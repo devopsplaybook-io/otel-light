@@ -11,8 +11,8 @@ The repository is a monorepo with three components:
 | Component           | Technology                           | Port | Role                                                               |
 | ------------------- | ------------------------------------ | ---- | ------------------------------------------------------------------ |
 | `otel-light-server` | Node.js + Fastify + TypeScript       | 8080 | API server: OTLP ingestion, analytics, auth, maintenance           |
-| `otel-light-web`    | Nuxt 4.6.4 (Vue 3)                   | 3000 | Static frontend (pre-rendered, served by the server)               |
-| `otel-light-proxy`  | Traefik v2.11.63 (pre-compiled binary) | 9012 | Dev reverse proxy: routes `/api/` and `/v1/` to server, `/` to web |
+| `otel-light-web`    | Nuxt 4.7.1 (Vue 3)                   | 3000 | Static frontend (pre-rendered, served by the server)               |
+| `otel-light-proxy`  | Traefik v2.11.64 (pre-compiled binary) | 9012 | Dev reverse proxy: routes `/api/` and `/v1/` to server, `/` to web |
 
 In production, all three run inside a single Docker container. The server serves the pre-built web assets via `@fastify/static`, eliminating the need for the proxy. The proxy is only used in local development with PM2.
 
@@ -233,7 +233,7 @@ Both pass `node_app_directories: '["otel-light-server", "otel-light-web"]'` to t
 
 | Package                | Role                                                |
 | ---------------------- | --------------------------------------------------- |
-| `nuxt` (4.6.4)         | Nuxt 4 framework (Vue 3, SSR disabled)              |
+| `nuxt` (4.7.1)         | Nuxt 4 framework (Vue 3, SSR disabled)              |
 | `vue3-apexcharts`      | Vue 3 wrapper for ApexCharts                        |
 | `apexcharts`           | Chart library for trace/metric visualization         |
 | `pinia` / `@pinia/nuxt`| Authentication and services stores                  |
@@ -335,4 +335,5 @@ Key config fields (in addition to those inherited from ConfigBase):
 - **Self-metrics refresh**: `METRICS_SELF_REFRESH_MINUTES` is clamped to `1–1440` by `Config.reload()` and `SelfMetricsGetRefreshIntervalMs` falls back to 10 minutes for `0`/invalid values, never below one minute. The refresh timer is `unref()`'d so it never keeps the process (or a test runner) alive.
 - **Ingestion normalization and limits**: Traces/logs routes normalize ids (50 chars), names/service values (2000), keywords (4000) and log text (65,536) before binding, reject non-finite/out-of-range timestamps and report rejects in `partialSuccess` (`rejectedSpans` / `rejectedLogRecords`). `attributes`/`rawSpan`/`rawMetric` stay raw JSON and are bounded only by `INGESTION_BODY_LIMIT_BYTES` and retention. Do not add validation that could throw on a single record and abort the whole batch.
 - **Restart-only settings**: body limits, rate limits, `API_TRUST_PROXY`, `CORS_POLICY_ORIGIN`, database settings, analytics init values and the scheduled-job/refresh intervals are captured at startup (route registration, `*Init` functions, timers). Changing them in `config.json` has no effect until a restart/rollout. The full list is in the README "Settings applied at startup" section — keep it in sync when adding startup-captured settings.
-- **Shipped dependency audit**: `@fastify/static` pins `glob ^13`, whose `minimatch` advisory is fixed in `glob 14`; `package.json` therefore carries a scoped `overrides` entry `"@fastify/static": { "glob": "^14.0.3" }`. Keep the CI audit gate (`audit_enabled: true`) and re-check `npm audit --omit=dev` when upgrading. Do not add `minimatch` back as a direct dependency (nothing imports it).
+- **Shipped dependency audit**: `@fastify/static` v10 pinned `glob ^13`, whose `minimatch` advisory is fixed in `glob 14`; v11 depends on `glob ^14` itself and `package.json` keeps the scoped `overrides` entry `"@fastify/static": { "glob": "^14.0.3" }`. Keep the CI audit gate (`audit_enabled: true`) and re-check `npm audit --omit=dev` when upgrading. Do not add `minimatch` back as a direct dependency (nothing imports it).
+- **Static dotfiles are not served**: `@fastify/static` v11 changed the `dotfiles` default from `allow` to `ignore`, so a request for a dotfile under `web/` no longer returns the file (it falls through to the SPA `index.html` handler). The pre-rendered output ships no dotfiles; pass `dotfiles: "allow"` explicitly if a deployment ever needs to serve one (for example `/.well-known/...`).
