@@ -192,6 +192,54 @@ describe("MetricsRoutes POST /v1/metrics", () => {
     ]);
   });
 
+  it("truncates long service/version/metric names in rows and rollups alike", async () => {
+    const longName = "s".repeat(2_500);
+    const longVersion = "v".repeat(2_500);
+    const longMetric = "m".repeat(2_500);
+    const truncated = (value: string) => value.substring(0, 2_000);
+
+    (SignalUtilsGetServiceName as jest.Mock).mockReturnValue(longName);
+    (SignalUtilsGetServiceVersion as jest.Mock).mockReturnValue(longVersion);
+
+    await fastify.inject({
+      method: "POST",
+      url: "/v1/metrics",
+      payload: buildBody([
+        mockMetric({
+          name: longMetric,
+          gauge: { dataPoints: [{ timeUnixNano: 1700000000000000 }] },
+        }),
+      ]),
+    });
+
+    const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
+    expect(rows[0][0]).toBe(truncated(longMetric)); // name
+    expect(rows[0][1]).toBe(truncated(longName)); // serviceName
+    expect(rows[0][2]).toBe(truncated(longVersion)); // serviceVersion
+    expect((rows[0][7] as string).length).toBeLessThanOrEqual(4_000); // keywords
+
+    const [, signalEntries] = (SignalRollupsRecordSignalInsert as jest.Mock)
+      .mock.calls[0];
+    expect(signalEntries).toEqual([
+      {
+        serviceName: truncated(longName),
+        serviceVersion: truncated(longVersion),
+        time: 1700000000000000,
+      },
+    ]);
+
+    const nameEntries = (SignalRollupsRecordMetricNamesInsert as jest.Mock).mock
+      .calls[0][0];
+    expect(nameEntries).toEqual([
+      {
+        serviceName: truncated(longName),
+        name: truncated(longMetric),
+        type: "gauge",
+        time: 1700000000000000,
+      },
+    ]);
+  });
+
   it("still returns 200 when rollup recording fails", async () => {
     (SignalRollupsRecordSignalInsert as jest.Mock).mockRejectedValue(
       new Error("rollup unavailable"),
