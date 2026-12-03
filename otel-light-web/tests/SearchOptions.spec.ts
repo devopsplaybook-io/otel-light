@@ -4,9 +4,21 @@ vi.mock("~~/services/AnalyticsQueue", () => ({
   analyticsFetch: vi.fn().mockResolvedValue({ ok: false }),
 }));
 
+vi.mock("~~/services/SavedViewsService", () => ({
+  SavedViewsService: {
+    list: vi.fn().mockResolvedValue([]),
+    create: vi.fn(),
+    update: vi.fn(),
+    remove: vi.fn(),
+  },
+}));
+
 import { createApp, h, ref } from "vue";
 import { createPinia, setActivePinia } from "pinia";
 import SearchOptions from "../components/SearchOptions.vue";
+import { AuthService } from "~~/services/AuthService";
+import { SavedViewsService } from "~~/services/SavedViewsService";
+import { EventBus, EventTypes } from "~~/services/EventBus";
 
 const mountedApps: Array<{ app: any; container: HTMLElement }> = [];
 
@@ -109,5 +121,30 @@ describe("SearchOptions name round-trip", () => {
   it("does not render a name chip without a name", () => {
     const { container } = mountOptions({ from: "3600" });
     expect(container.querySelector(".search-chip")).toBeNull();
+  });
+
+  it("surfaces a saved-view listing failure as a non-blocking toast", async () => {
+    const authSpy = vi
+      .spyOn(AuthService, "isAuthenticated")
+      .mockReturnValue(true);
+    (SavedViewsService.list as any).mockRejectedValueOnce({
+      response: { status: 500 },
+    });
+    const alerts: any[] = [];
+    const onAlert = (message: any) => alerts.push(message);
+    EventBus.on(EventTypes.ALERT_MESSAGE, onAlert);
+    try {
+      const { vm } = mountOptions({ from: "3600" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(vm.value.savedViews).toEqual([]);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0].type).toBe("error");
+      expect(alerts[0].text).toContain("Saved views unavailable");
+      expect(alerts[0].text).toContain("HTTP 500");
+    } finally {
+      EventBus.off(EventTypes.ALERT_MESSAGE, onAlert);
+      authSpy.mockRestore();
+    }
   });
 });

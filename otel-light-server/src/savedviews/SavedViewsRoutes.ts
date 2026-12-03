@@ -106,10 +106,10 @@ export class SavedViewsRoutes {
           dbType === "postgres" ? `"${ident}"` : ident;
         const params: unknown[] = [user.id];
         let sql =
-          `SELECT * FROM saved_views WHERE (${q("userId")} = 1 OR ${q("shared")} = 1)`;
+          `SELECT * FROM saved_views WHERE (${q("userId")} = ? OR ${q("shared")} = 1)`;
         if (signalType) {
           params.push(signalType);
-          sql += ` AND ${q("signalType")} = ${dbType === "postgres" ? "$2" : "?"}`;
+          sql += ` AND ${q("signalType")} = ?`;
         }
         sql += ` ORDER BY ${q("name")} ASC, ${q("dateCreated")} ASC`;
         const rows = await DbUtilsQuerySQL(OTelRequestSpan(req), sql, params);
