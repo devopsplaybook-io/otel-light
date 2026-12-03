@@ -297,6 +297,78 @@ export class Config extends ConfigBase {
       1,
       1_000_000,
     );
+    this.STATIC_REPORT_TOP_N = this.clampInteger(
+      "STATIC_REPORT_TOP_N",
+      this.STATIC_REPORT_TOP_N,
+      30,
+      1,
+      1000,
+    );
+    this.STATIC_REPORT_PERIOD_DAYS = this.clampInteger(
+      "STATIC_REPORT_PERIOD_DAYS",
+      this.STATIC_REPORT_PERIOD_DAYS,
+      30,
+      1,
+      3650,
+    );
+    this.LLM_RECOMMENDATION_PERIOD_HOURS = this.clampInteger(
+      "LLM_RECOMMENDATION_PERIOD_HOURS",
+      this.LLM_RECOMMENDATION_PERIOD_HOURS,
+      24,
+      1,
+      8760,
+    );
+    this.MAINTENANCE_ORPHAN_LOOKBACK_HOURS = this.clampInteger(
+      "MAINTENANCE_ORPHAN_LOOKBACK_HOURS",
+      this.MAINTENANCE_ORPHAN_LOOKBACK_HOURS,
+      24,
+      1,
+      8760,
+    );
+    this.METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS = this.clampInteger(
+      "METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS",
+      this.METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS,
+      12,
+      1,
+      8760,
+    );
+    this.METRICS_COMPRESS_HOUR_THRESHOLD_DAYS = this.clampInteger(
+      "METRICS_COMPRESS_HOUR_THRESHOLD_DAYS",
+      this.METRICS_COMPRESS_HOUR_THRESHOLD_DAYS,
+      7,
+      1,
+      3650,
+    );
+    this.ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES = this.clampInteger(
+      "ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES",
+      this.ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES,
+      15,
+      1,
+      1440,
+    );
+    this.ERROR_ALERTS_STARTUP_DELAY_MINUTES = this.clampInteger(
+      "ERROR_ALERTS_STARTUP_DELAY_MINUTES",
+      this.ERROR_ALERTS_STARTUP_DELAY_MINUTES,
+      1,
+      0,
+      1440,
+    );
+  }
+
+  private clampInteger(
+    name: string,
+    requested: number,
+    fallback: number,
+    min: number,
+    max: number,
+  ): number {
+    const clamped = ConfigClampNumber(requested, fallback, min, max);
+    if (clamped !== requested) {
+      logger.warn(
+        `${name} ${requested} is not a valid integer in range ${min}-${max}; using ${clamped}.`,
+      );
+    }
+    return clamped;
   }
 
   public warnIfDefaultJWTKey(): void {

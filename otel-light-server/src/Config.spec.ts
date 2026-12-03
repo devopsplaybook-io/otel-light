@@ -29,7 +29,7 @@ import { Config } from "./Config";
 
 const mockModuleLogger = (
   jest.requireMock("./OTelContext") as {
-    __moduleLogger: { error: jest.Mock };
+    __moduleLogger: { error: jest.Mock; warn: jest.Mock };
   }
 ).__moduleLogger;
 
@@ -305,6 +305,156 @@ describe("Config background refresh and LLM sampling caps (M5/M7)", () => {
     });
     await high.reload();
     expect(high.LLM_RECOMMENDATION_SAMPLE_CAP).toBe(1_000_000);
+  });
+});
+
+describe("Config clamps background numeric settings to integers (C4)", () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "otel-light-config-"));
+    jest.clearAllMocks();
+  });
+
+  afterEach(async () => {
+    await fs.remove(tmpDir);
+  });
+
+  const newConfig = async (configContent?: object): Promise<Config> => {
+    const configFile = path.join(tmpDir, "config.json");
+    if (configContent) {
+      await fs.writeJson(configFile, configContent);
+    }
+    const config = new Config();
+    config.CONFIG_FILE = configFile;
+    return config;
+  };
+
+  // zeroWarns: false only for ERROR_ALERTS_STARTUP_DELAY_MINUTES, where 0 is a
+  // valid "evaluate immediately" value (min = 0).
+  const fields = [
+    { name: "STATIC_REPORT_TOP_N", min: 1, max: 1000, zeroWarns: true },
+    { name: "STATIC_REPORT_PERIOD_DAYS", min: 1, max: 3650, zeroWarns: true },
+    {
+      name: "LLM_RECOMMENDATION_PERIOD_HOURS",
+      min: 1,
+      max: 8760,
+      zeroWarns: true,
+    },
+    {
+      name: "MAINTENANCE_ORPHAN_LOOKBACK_HOURS",
+      min: 1,
+      max: 8760,
+      zeroWarns: true,
+    },
+    {
+      name: "METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS",
+      min: 1,
+      max: 8760,
+      zeroWarns: true,
+    },
+    {
+      name: "METRICS_COMPRESS_HOUR_THRESHOLD_DAYS",
+      min: 1,
+      max: 3650,
+      zeroWarns: true,
+    },
+    {
+      name: "ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES",
+      min: 1,
+      max: 1440,
+      zeroWarns: true,
+    },
+    {
+      name: "ERROR_ALERTS_STARTUP_DELAY_MINUTES",
+      min: 0,
+      max: 1440,
+      zeroWarns: false,
+    },
+  ];
+
+  it.each(fields)(
+    "truncates a fractional $name to an integer",
+    async ({ name, min }) => {
+      const config = await newConfig({ [name]: 1.5 });
+      await config.reload();
+      expect(config[name]).toBe(Math.trunc(1.5));
+      expect(config[name]).toBeGreaterThanOrEqual(min);
+      expect(mockModuleLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining(name),
+      );
+    },
+  );
+
+  it.each(fields)("clamps a negative $name to the minimum", async ({ name, min }) => {
+    const config = await newConfig({ [name]: -5 });
+    await config.reload();
+    expect(config[name]).toBe(min);
+    expect(mockModuleLogger.warn).toHaveBeenCalledWith(
+      expect.stringContaining(name),
+    );
+  });
+
+  it.each(fields)("clamps $name at its zero boundary", async ({ name, min, zeroWarns }) => {
+    const config = await newConfig({ [name]: 0 });
+    await config.reload();
+    expect(config[name]).toBe(min);
+    if (zeroWarns) {
+      expect(mockModuleLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining(name),
+      );
+    } else {
+      expect(mockModuleLogger.warn).not.toHaveBeenCalledWith(
+        expect.stringContaining(name),
+      );
+    }
+  });
+
+  it.each(fields)("caps an absurd $name at the maximum", async ({ name, max }) => {
+    const config = await newConfig({ [name]: 1_000_000_000 });
+    await config.reload();
+    expect(config[name]).toBe(max);
+    expect(mockModuleLogger.warn).toHaveBeenCalledWith(
+      expect.stringContaining(name),
+    );
+  });
+
+  it("keeps valid in-range integers unchanged without a warning", async () => {
+    const config = await newConfig({
+      STATIC_REPORT_TOP_N: 50,
+      STATIC_REPORT_PERIOD_DAYS: 90,
+      LLM_RECOMMENDATION_PERIOD_HOURS: 48,
+      MAINTENANCE_ORPHAN_LOOKBACK_HOURS: 72,
+      METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS: 24,
+      METRICS_COMPRESS_HOUR_THRESHOLD_DAYS: 14,
+      ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES: 30,
+      ERROR_ALERTS_STARTUP_DELAY_MINUTES: 0,
+    });
+    await config.reload();
+
+    expect(config.STATIC_REPORT_TOP_N).toBe(50);
+    expect(config.STATIC_REPORT_PERIOD_DAYS).toBe(90);
+    expect(config.LLM_RECOMMENDATION_PERIOD_HOURS).toBe(48);
+    expect(config.MAINTENANCE_ORPHAN_LOOKBACK_HOURS).toBe(72);
+    expect(config.METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS).toBe(24);
+    expect(config.METRICS_COMPRESS_HOUR_THRESHOLD_DAYS).toBe(14);
+    expect(config.ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES).toBe(30);
+    expect(config.ERROR_ALERTS_STARTUP_DELAY_MINUTES).toBe(0);
+    for (const { name } of fields) {
+      expect(mockModuleLogger.warn).not.toHaveBeenCalledWith(
+        expect.stringContaining(name),
+      );
+    }
+  });
+
+  it("emits no clamp warning for any field with the default config", async () => {
+    const config = await newConfig();
+    await config.reload();
+    for (const { name } of fields) {
+      expect(mockModuleLogger.warn).not.toHaveBeenCalledWith(
+        expect.stringContaining(name),
+      );
+    }
   });
 });
 

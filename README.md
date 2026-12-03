@@ -115,8 +115,8 @@ See the [ConfigMap YAML](docs/deployments/kubernetes/otel-light/base/configmap.y
 | LOGIN_CODE_APPROVE_REQUIRE_PASSWORD                     | Require the approving user's password when approving a login code | false                          | Config file or environment variable |
 | API_TRUST_PROXY                                         | Trust `X-Forwarded-For` for client IPs (enable only behind a trusted reverse proxy) | false        | Config file or environment variable |
 | CORS_POLICY_ORIGIN                                      | CORS allowed origin (empty = CORS disabled)           | (empty)                                     | Config file or environment variable |
-| METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS                 | Hours before minute-level metrics are compressed      | 12                                          | Config file or environment variable |
-| METRICS_COMPRESS_HOUR_THRESHOLD_DAYS                    | Days before hour-level metrics are compressed         | 7                                           | Config file or environment variable |
+| METRICS_COMPRESS_MINUTE_THRESHOLD_HOURS                 | Hours before minute-level metrics are compressed (clamped to 1–8760) | 12                               | Config file or environment variable |
+| METRICS_COMPRESS_HOUR_THRESHOLD_DAYS                    | Days before hour-level metrics are compressed (clamped to 1–3650) | 7                                   | Config file or environment variable |
 | MAINTENANCE_FREQUENCY_HOURS                             | Frequency of execution of maintenance rule (in hours) | 6                                           | Config file or environment variable |
 | CACHE_REFRESH_MINUTES                                   | Interval (in minutes) to refresh the services cache   | 10                                          | Config file or environment variable |
 | METRICS_SELF_REFRESH_MINUTES                            | Refresh interval (in minutes) for the self-metrics gauges (clamped to 1–1440) | 10                        | Config file or environment variable |
@@ -136,23 +136,23 @@ See the [ConfigMap YAML](docs/deployments/kubernetes/otel-light/base/configmap.y
 | LLM_MODEL                                               | LLM model name                                        | `deepseek-chat`                             | Config file or environment variable |
 | LLM_THINKING_MODE                                       | Thinking mode for reasoning LLMs (`disabled`, `enabled` or `omit`) | `disabled`                                  | Config file or environment variable |
 | LLM_RECOMMENDATION_SCHEDULE_CRON                        | Cron expression for daily recommendation generation   | `20 0 * * *`                                | Config file or environment variable |
-| LLM_RECOMMENDATION_PERIOD_HOURS                         | Hours of telemetry data to include in each report     | 24                                          | Config file or environment variable |
+| LLM_RECOMMENDATION_PERIOD_HOURS                         | Hours of telemetry data to include in each report (clamped to 1–8760) | 24                             | Config file or environment variable |
 | LLM_RECOMMENDATION_SAMPLE_CAP                           | Max root spans deterministically sampled for percentiles | 20000                                     | Config file or environment variable |
 | LLM_RECOMMENDATION_TIMEOUT_SECONDS                      | Overall budget for all LLM attempts (including retries and backoff) | 180                            | Config file or environment variable |
 | LLM_RECOMMENDATION_STARTUP_DELAY_MINUTES                | Delay before the initial recommendation generation    | 2                                           | Config file or environment variable |
 | STATIC_REPORT_SCHEDULE_CRON                             | Cron expression for the longest-traces report         | `40 0 * * *`                                | Config file or environment variable |
-| STATIC_REPORT_TOP_N                                     | Top N traces kept in each static report               | 30                                          | Config file or environment variable |
-| STATIC_REPORT_PERIOD_DAYS                               | Lookback period (in days) for the static reports      | 30                                          | Config file or environment variable |
+| STATIC_REPORT_TOP_N                                     | Top N traces kept in each static report (clamped to 1–1000) | 30                                    | Config file or environment variable |
+| STATIC_REPORT_PERIOD_DAYS                               | Lookback period (in days) for the static reports (clamped to 1–3650) | 30                           | Config file or environment variable |
 | MOST_CALLED_TRACES_SCHEDULE_CRON                        | Cron expression for the most-called-traces report     | `0 1 * * *`                                 | Config file or environment variable |
 | LONGEST_TRACES_STARTUP_DELAY_MINUTES                    | Delay before the initial longest-traces report        | 15                                          | Config file or environment variable |
 | MOST_CALLED_TRACES_STARTUP_DELAY_MINUTES                | Delay before the initial most-called-traces report    | 25                                          | Config file or environment variable |
 | SCHEDULED_JOB_JITTER_MINUTES                            | Random delay (0..N minutes) added after a heavy job's cron fire | 5                                  | Config file or environment variable |
 | SCHEDULED_JOB_OVERLAP_WAIT_MINUTES                      | How long a heavy job waits for another running job before skipping that run | 30                    | Config file or environment variable |
-| MAINTENANCE_ORPHAN_LOOKBACK_HOURS                       | Lookback window for orphan-span cleanup scans         | 24                                          | Config file or environment variable |
+| MAINTENANCE_ORPHAN_LOOKBACK_HOURS                       | Lookback window for orphan-span cleanup scans (clamped to 1–8760) | 24                              | Config file or environment variable |
 | NOTIFICATIONS_API                                       | Notifications API endpoint URL (empty = notifications disabled) | (empty)                           | Config file or environment variable |
 | NOTIFICATIONS_TOKEN                                     | Notifications API token                               | (empty)                                     | Config file or environment variable |
-| ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES               | Interval (in minutes) between alert rule evaluations  | 15                                     | Config file or environment variable |
-| ERROR_ALERTS_STARTUP_DELAY_MINUTES                      | Delay before the first alert rule evaluation          | 1                                           | Config file or environment variable |
+| ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES               | Interval (in minutes) between alert rule evaluations (clamped to 1–1440) | 15                    | Config file or environment variable |
+| ERROR_ALERTS_STARTUP_DELAY_MINUTES                      | Delay before the first alert rule evaluation (clamped to 0–1440) | 1                                   | Config file or environment variable |
 
 When `LOGIN_CODE_ENABLED` is set, the server mounts the cross-device "login with a code" routes under `/api/users/login-codes` (shared `@devopsplaybook.io/common-utils` implementation, protocol documented in its `docs/login-with-code.md`) and the web UI offers a code login card and a device-approval card. Only `LOGIN_CODE_ENABLED` is required; the other `LOGIN_CODE_*` tuning keys keep their defaults. With the flag off, the routes are not exposed and the UI is unchanged (password login only).
 
