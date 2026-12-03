@@ -244,6 +244,11 @@ import { ServicesStore } from "~/stores/ServicesStore";
 import { AuthService } from "~/services/AuthService";
 import { SavedViewsService } from "~/services/SavedViewsService";
 import {
+  ErrorAlertText,
+  EventBus,
+  EventTypes,
+} from "~/services/EventBus";
+import {
   SearchQueryEmptyState,
   SearchQueryFromRouteQuery,
   SearchQueryStateFromParams,
@@ -407,10 +412,13 @@ export default {
       }
       try {
         this.savedViews = await SavedViewsService.list(this.type);
-      } catch {
+      } catch (err) {
         // Saved views are an optional convenience: keep the plain search
-        // usable when the backend rejects the listing.
+        // usable, but surface the failure so a backend regression is visible
+        // instead of silently showing "no saved views".
         this.savedViews = [];
+        this.selectedViewId = "";
+        this.emitViewAlert(`Saved views unavailable: ${ErrorAlertText(err)}`);
       }
     },
     onSavedViewSelected() {
@@ -480,9 +488,15 @@ export default {
         this.reportViewError(err);
       }
     },
-    reportViewError() {
+    reportViewError(err) {
       this.savedViews = [];
       this.selectedViewId = "";
+      this.emitViewAlert(
+        `Saved view action failed: ${ErrorAlertText(err)}`,
+      );
+    },
+    emitViewAlert(text) {
+      EventBus.emit(EventTypes.ALERT_MESSAGE, { type: "error", text });
     },
     toggleFilters() {
       this.filtersExpanded = !this.filtersExpanded;
