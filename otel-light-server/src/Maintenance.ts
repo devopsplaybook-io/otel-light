@@ -402,10 +402,13 @@ function skipCleanupRule(
   return { status: "skipped", deletedRows: 0, message };
 }
 
-// Orphan traces (no root span ever seen). The scan is bounded to the recent
-// lookback window (MAINTENANCE_ORPHAN_LOOKBACK_HOURS) so the job no longer
-// full-scans the table; the 1h grace period still protects in-flight traces.
-// Traces whose spans all fall outside the window are not considered.
+// Orphan traces (no root span anywhere in the table). The candidate scan is
+// bounded to the recent lookback window (MAINTENANCE_ORPHAN_LOOKBACK_HOURS) so
+// the job no longer full-scans the table; the 1h grace period still protects
+// in-flight traces. Root existence is decided over the whole table (NOT EXISTS
+// on parentSpanId IS NULL), so a trace whose root started before the window, or
+// whose root arrives after its children, is never deleted. Traces whose spans
+// all fall outside the window are not considered (retention ages them out).
 async function MaintenanceDeleteOrphanTraces(span: Span): Promise<void> {
   const dbType = DbUtilsGetType();
   const graceEnd = (Date.now() - 60 * 60 * 1000) * 1_000_000;
@@ -667,14 +670,17 @@ const SQL_QUERIES = {
     " GROUP BY serviceName, serviceVersion",
   DELETE_ORPHAN_TRACES:
     "DELETE FROM traces WHERE traceId IN (" +
-    "SELECT traceId FROM traces WHERE startTime >= ? GROUP BY traceId" +
-    "  HAVING SUM(CASE WHEN parentSpanId IS NULL THEN 1 ELSE 0 END) = 0" +
-    "         AND MAX(startTime) < ?)",
+    "SELECT t.traceId FROM (" +
+    "SELECT traceId, MAX(startTime) AS maxStart FROM traces WHERE startTime >= ?" +
+    " GROUP BY traceId) t WHERE t.maxStart < ?" +
+    " AND NOT EXISTS (SELECT 1 FROM traces r WHERE r.traceId = t.traceId AND r.parentSpanId IS NULL))",
   GET_ORPHAN_TRACES_DELTAS:
     "SELECT serviceName, serviceVersion, COUNT(*) AS cnt FROM traces WHERE traceId IN (" +
-    "SELECT traceId FROM traces WHERE startTime >= ? GROUP BY traceId" +
-    "  HAVING SUM(CASE WHEN parentSpanId IS NULL THEN 1 ELSE 0 END) = 0" +
-    "         AND MAX(startTime) < ?) GROUP BY serviceName, serviceVersion",
+    "SELECT t.traceId FROM (" +
+    "SELECT traceId, MAX(startTime) AS maxStart FROM traces WHERE startTime >= ?" +
+    " GROUP BY traceId) t WHERE t.maxStart < ?" +
+    " AND NOT EXISTS (SELECT 1 FROM traces r WHERE r.traceId = t.traceId AND r.parentSpanId IS NULL))" +
+    " GROUP BY serviceName, serviceVersion",
   // PostgreSQL: one data-modifying CTE returns exactly the deleted rows, so
   // the deltas cannot drift from concurrent ingestion.
   DELETE_TRACES_RETURN_DELTAS: (serviceName: string | null) =>
@@ -701,9 +707,11 @@ const SQL_QUERIES = {
   DELETE_ORPHAN_TRACES_RETURN_DELTAS:
     'WITH deleted AS (' +
     'DELETE FROM traces WHERE "traceId" IN (' +
-    'SELECT "traceId" FROM traces WHERE "startTime" >= $1 GROUP BY "traceId"' +
-    ' HAVING SUM(CASE WHEN "parentSpanId" IS NULL THEN 1 ELSE 0 END) = 0' +
-    ' AND MAX("startTime") < $2)' +
+    'SELECT t."traceId" FROM (' +
+    'SELECT "traceId", MAX("startTime") AS "maxStart" FROM traces' +
+    ' WHERE "startTime" >= $1 GROUP BY "traceId"' +
+    ') t WHERE t."maxStart" < $2 AND NOT EXISTS (' +
+    'SELECT 1 FROM traces r WHERE r."traceId" = t."traceId" AND r."parentSpanId" IS NULL))' +
     ' RETURNING "serviceName", "serviceVersion")' +
     ' SELECT "serviceName", "serviceVersion", COUNT(*) AS cnt FROM deleted' +
     ' GROUP BY "serviceName", "serviceVersion"',
