@@ -41,6 +41,14 @@ jest.mock("./reports/Recommendation", () => ({
   RecommendationGenerate: jest.fn(),
 }));
 
+// Mock the mutex here: a "never-settling" generation below would otherwise
+// hold the real global mutex for the rest of the suite. The real mutex is
+// exercised in reports/ReportsRegeneration.spec.ts.
+jest.mock("./ScheduledJobs", () => ({
+  ScheduledJobRunExclusive: jest.fn(async (_name: string, run: () => Promise<void>) => run()),
+  ScheduledJobOverlapWaitMinutes: jest.fn(() => 0),
+}));
+
 import {
   AuthGetLiveUser,
   AuthHasScope,
@@ -57,7 +65,11 @@ import {
   MostCalledTracesReportGetCached,
   MostCalledTracesReportGenerate,
 } from "./reports/MostCalledTracesReport";
-import { RecommendationGetCached } from "./reports/Recommendation";
+import {
+  RecommendationGenerate,
+  RecommendationGetCached,
+} from "./reports/Recommendation";
+import { ScheduledJobRunExclusive } from "./ScheduledJobs";
 import { AnalyticsServicesRoutes } from "./analytics/AnalyticsServicesRoutes";
 import { AnalyticsStatsRoutes } from "./analytics/AnalyticsStatsRoutes";
 import { ReportsRoutes } from "./reports/ReportsRoutes";
@@ -151,6 +163,7 @@ describe("Scope enforcement (H3)", () => {
     (LongestTracesReportGenerate as jest.Mock).mockResolvedValue(undefined);
     (MostCalledTracesReportGenerate as jest.Mock).mockResolvedValue(undefined);
     (RecommendationGetCached as jest.Mock).mockResolvedValue(null);
+    (RecommendationGenerate as jest.Mock).mockResolvedValue(undefined);
   });
 
   const GET_ENDPOINTS = [
@@ -314,6 +327,38 @@ describe("Scope enforcement (H3)", () => {
     expect(res.statusCode).toBe(202);
     expect(res.json()).toEqual({ started: true });
     expect(LongestTracesReportGenerate).toHaveBeenCalled();
+  });
+
+  it("regenerates the recommendation for admins through the exclusive scheduler", async () => {
+    mockAuthUser({ role: "admin", scopes: [] });
+    const res = await fastify.inject({
+      method: "POST",
+      url: "/api/recommendation/regenerate",
+    });
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toEqual({ started: true });
+    expect(ScheduledJobRunExclusive).toHaveBeenCalledWith(
+      "llm-recommendation-regenerate",
+      RecommendationGenerate,
+      expect.anything(),
+    );
+    expect(RecommendationGenerate).toHaveBeenCalled();
+  });
+
+  it("accepts POST /api/recommendation/regenerate without waiting for the generation", async () => {
+    mockAuthUser({ role: "admin", scopes: [] });
+    // A generation that never settles proves the route answers 202 instead of
+    // holding the request for the whole LLM timeout.
+    (RecommendationGenerate as jest.Mock).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    const res = await fastify.inject({
+      method: "POST",
+      url: "/api/recommendation/regenerate",
+    });
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toEqual({ started: true });
+    expect(RecommendationGenerate).toHaveBeenCalled();
   });
 
   it.each([

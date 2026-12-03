@@ -38,10 +38,13 @@ import {
   AuthInit,
   AuthSessionPolicyLog,
   AuthSetOTel,
+  FastifyErrorHandlerRegister,
   UsersApiTokensDataSetOTel,
   UsersDataSetOTel,
   UsersRoutes,
 } from "@devopsplaybook.io/common-utils";
+import { ScheduledJobSetOverlapWaitMinutes } from "./ScheduledJobs";
+import { StaticAssetsSetHeaders } from "./StaticAssets";
 import { DbUtilsSetOTel, DbUtilsInit } from "./utils-std-ts/DbUtils";
 import { DbUtilsNoTelemetrySetLogger } from "./utils-std-ts/DbUtilsNoTelemetry";
 import { LogsRoutes } from "./v1/logs/LogsRoutes";
@@ -59,6 +62,7 @@ Promise.resolve().then(async () => {
   //
   const config = new Config();
   await config.reload();
+  ScheduledJobSetOverlapWaitMinutes(config.SCHEDULED_JOB_OVERLAP_WAIT_MINUTES);
   AuthSessionPolicyLog(config, {
     app: "otel-light",
     logger: (message: string) => logger.info(message),
@@ -122,6 +126,9 @@ Promise.resolve().then(async () => {
     },
     trustProxy: config.API_TRUST_PROXY,
   });
+  // Server-side (5xx) failures log their details and answer a generic body;
+  // client errors (4xx) keep their validation message and code.
+  FastifyErrorHandlerRegister(fastify);
 
   await fastify.register(fastifyCompress, {
     global: true,
@@ -208,6 +215,7 @@ Promise.resolve().then(async () => {
     etag: true,
     lastModified: true,
     cacheControl: true,
+    setHeaders: StaticAssetsSetHeaders,
   });
 
   // Everything under /_nuxt is content-hashed by Vite, so those files can be
@@ -221,6 +229,7 @@ Promise.resolve().then(async () => {
     lastModified: true,
     immutable: true,
     cacheControl: true,
+    setHeaders: StaticAssetsSetHeaders,
   });
 
   fastify.setNotFoundHandler((request, reply) => {

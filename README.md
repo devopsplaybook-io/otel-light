@@ -243,6 +243,7 @@ When `LLM_API_KEY` is configured, OTel Light automatically generates a daily tel
 ### API
 
 - `GET /api/recommendation` — Returns the latest cached recommendation (analysis + recommendations + raw statistics). Requires both the `traces` and `logs` scopes because the payload includes log-derived statistics.
+- `POST /api/recommendation/regenerate` (admin) — Starts a serialized background regeneration and answers `202 { "started": true }` immediately instead of holding the request for the LLM timeout. Poll `GET /api/recommendation` until its `generatedAt` changes. Regenerations share the scheduled-job mutex, so they never run concurrently with each other or with scheduled runs.
 
 ### Frontend
 

@@ -12,7 +12,9 @@ jest.mock("./OTelContext", () => {
 
 import {
   ScheduledJobComputeJitterMs,
+  ScheduledJobOverlapWaitMinutes,
   ScheduledJobRunExclusive,
+  ScheduledJobSetOverlapWaitMinutes,
 } from "./ScheduledJobs";
 
 const sleep = (ms: number): Promise<void> =>
@@ -74,8 +76,7 @@ describe("ScheduledJobRunExclusive", () => {
   });
 });
 
-describe("ScheduledJobComputeJitterMs", () => {
-  it("returns 0 when jitter is disabled", () => {
+describe("ScheduledJobComputeJitterMs", () => {  it("returns 0 when jitter is disabled", () => {
     expect(ScheduledJobComputeJitterMs(0)).toBe(0);
     expect(ScheduledJobComputeJitterMs(-5)).toBe(0);
   });
@@ -86,5 +87,30 @@ describe("ScheduledJobComputeJitterMs", () => {
     const upper = ScheduledJobComputeJitterMs(5, () => 0.999999);
     expect(upper).toBeGreaterThan(0);
     expect(upper).toBeLessThan(300_000);
+  });
+});
+
+describe("ScheduledJobOverlapWaitMinutes", () => {
+  afterEach(() => {
+    ScheduledJobSetOverlapWaitMinutes(30);
+  });
+
+  it("defaults to 30 minutes", () => {
+    expect(ScheduledJobOverlapWaitMinutes()).toBe(30);
+  });
+
+  it("applies the configured value", () => {
+    ScheduledJobSetOverlapWaitMinutes(5);
+    expect(ScheduledJobOverlapWaitMinutes()).toBe(5);
+  });
+
+  it("clamps negative values to 0", () => {
+    ScheduledJobSetOverlapWaitMinutes(-5);
+    expect(ScheduledJobOverlapWaitMinutes()).toBe(0);
+  });
+
+  it("falls back to the default for non-finite values", () => {
+    ScheduledJobSetOverlapWaitMinutes(Number.NaN);
+    expect(ScheduledJobOverlapWaitMinutes()).toBe(30);
   });
 });

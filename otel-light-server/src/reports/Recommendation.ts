@@ -179,13 +179,23 @@ export async function RecommendationGenerate(): Promise<void> {
     logger.info("LLM recommendation generated and cached successfully", span);
 
     // Send notification with the recommendation and the per-service error
-    // digest (a quiet day is confirmed, not only breaches reported).
-    await NotificationSendRecommendation(
-      periodHours,
-      analysis,
-      recommendations,
-      stats.logs.perService,
-    );
+    // digest (a quiet day is confirmed, not only breaches reported). A
+    // notification failure must not be reported as a generation failure: the
+    // recommendation was generated and cached successfully.
+    try {
+      await NotificationSendRecommendation(
+        periodHours,
+        analysis,
+        recommendations,
+        stats.logs.perService,
+      );
+    } catch (notificationError) {
+      logger.error(
+        `Failed to send recommendation notification: ${notificationError.message}`,
+        notificationError,
+        span,
+      );
+    }
   } catch (err) {
     logger.error(
       `Failed to generate recommendation: ${err.message}`,

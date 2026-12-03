@@ -4,12 +4,29 @@ import { OTelLogger } from "./OTelContext";
 const logger = OTelLogger().createModuleLogger("ScheduledJobs");
 
 const DEFAULT_POLL_MS = 1000;
+const DEFAULT_OVERLAP_WAIT_MINUTES = 30;
 
 // In-process mutex serializing the heavy scheduled jobs (maintenance, LLM
 // recommendation, static reports) so they never run concurrently within one
 // server process. Cross-process overlap is mitigated by staggered cron
 // defaults plus jitter; there is no distributed lock.
 let jobBusy = false;
+
+// How long an overlapping job waits for the running one before skipping. Set
+// once at startup from SCHEDULED_JOB_OVERLAP_WAIT_MINUTES so admin-triggered
+// regenerations share the same setting as the scheduled runs.
+let overlapWaitMinutes = DEFAULT_OVERLAP_WAIT_MINUTES;
+
+export function ScheduledJobSetOverlapWaitMinutes(minutes: number): void {
+  const numeric = Number(minutes);
+  overlapWaitMinutes = Number.isFinite(numeric)
+    ? Math.max(numeric, 0)
+    : DEFAULT_OVERLAP_WAIT_MINUTES;
+}
+
+export function ScheduledJobOverlapWaitMinutes(): number {
+  return overlapWaitMinutes;
+}
 
 export async function ScheduledJobRunExclusive(
   name: string,

@@ -5,6 +5,10 @@ import {
 } from "@devopsplaybook.io/common-utils";
 import { OTelLogger } from "../OTelContext";
 import {
+  ScheduledJobOverlapWaitMinutes,
+  ScheduledJobRunExclusive,
+} from "../ScheduledJobs";
+import {
   LongestTracesReportGetCached,
   LongestTracesReportGenerate,
 } from "./LongestTracesReport";
@@ -46,8 +50,13 @@ export class ReportsRoutes {
         return;
       }
       // Generation can take longer than the proxy/browser timeout on a large
-      // database: accept the request and generate in the background.
-      void LongestTracesReportGenerate().catch((err) =>
+      // database: accept the request and generate in the background, serialized
+      // with the scheduled jobs and other admin-triggered regenerations.
+      void ScheduledJobRunExclusive(
+        "longest-traces-report-regenerate",
+        LongestTracesReportGenerate,
+        ScheduledJobOverlapWaitMinutes(),
+      ).catch((err) =>
         logger.error(`Failed to regenerate longest traces report: ${err.message}`),
       );
       return res.status(202).send({ started: true });
@@ -78,7 +87,11 @@ export class ReportsRoutes {
       } catch {
         return;
       }
-      void MostCalledTracesReportGenerate().catch((err) =>
+      void ScheduledJobRunExclusive(
+        "most-called-traces-report-regenerate",
+        MostCalledTracesReportGenerate,
+        ScheduledJobOverlapWaitMinutes(),
+      ).catch((err) =>
         logger.error(
           `Failed to regenerate most called traces report: ${err.message}`,
         ),
