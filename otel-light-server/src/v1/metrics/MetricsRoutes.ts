@@ -15,6 +15,11 @@ import {
   SignalRollupsRecordSignalInsert,
 } from "../../SignalRollups";
 import { SignalIngestionRegisterJsonProtocol } from "../SignalIngestion";
+import {
+  SignalNormalizationTruncate,
+  SIGNAL_KEYWORDS_MAX_LENGTH,
+  SIGNAL_NAME_MAX_LENGTH,
+} from "../../SignalNormalization";
 
 const logger = OTelLogger().createModuleLogger("v1/metrics");
 
@@ -97,11 +102,13 @@ export class MetricsRoutes {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           for (const resourceMetric of (req.body as any).resourceMetrics ??
             []) {
-            const serviceName = SignalUtilsGetServiceName(
-              resourceMetric.resource,
+            const serviceName = SignalNormalizationTruncate(
+              SignalUtilsGetServiceName(resourceMetric.resource),
+              SIGNAL_NAME_MAX_LENGTH,
             );
-            const serviceVersion = SignalUtilsGetServiceVersion(
-              resourceMetric.resource,
+            const serviceVersion = SignalNormalizationTruncate(
+              SignalUtilsGetServiceVersion(resourceMetric.resource),
+              SIGNAL_NAME_MAX_LENGTH,
             );
             for (const scopeMetric of resourceMetric.scopeMetrics ?? []) {
               const rows = [];
@@ -113,14 +120,14 @@ export class MetricsRoutes {
                 else if (metric.exponentialHistogram)
                   metricType = "exponentialHistogram";
                 else if (metric.summary) metricType = "summary";
-                const metricName = metric.name
-                  ? metric.name.substring(0, 2000)
-                  : "";
-                const keywords =
-                  `${serviceName}:${serviceVersion} ${serviceName} ${serviceVersion} ${metricName}`.substring(
-                    0,
-                    4000,
-                  );
+                const metricName = SignalNormalizationTruncate(
+                  metric.name,
+                  SIGNAL_NAME_MAX_LENGTH,
+                );
+                const keywords = SignalNormalizationTruncate(
+                  `${serviceName}:${serviceVersion} ${serviceName} ${serviceVersion} ${metricName}`,
+                  SIGNAL_KEYWORDS_MAX_LENGTH,
+                ).toLowerCase();
                 const rawMetricTime = getMetricTimeUnixNano(
                   metric,
                   ingestionTime,
@@ -138,17 +145,15 @@ export class MetricsRoutes {
                 });
                 rows.push([
                   metricName,
-                  serviceName ? serviceName.substring(0, 2000) : serviceName,
-                  serviceVersion
-                    ? serviceVersion.substring(0, 2000)
-                    : serviceVersion,
+                  serviceName,
+                  serviceVersion,
                   metricType,
                   rawMetricTime,
                   SignalUtilsCanonicalizeAttributes(
                     resourceMetric.resource?.attributes,
                   ),
                   JSON.stringify(metric),
-                  keywords.toLowerCase(),
+                  keywords,
                 ]);
               }
               await DbUtilsNoTelemetryBatchInsert(
