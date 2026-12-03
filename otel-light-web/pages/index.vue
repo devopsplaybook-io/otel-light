@@ -281,6 +281,7 @@ import {
   RecommendationBuildTraceLinks,
   RecommendationTraceQuery,
 } from "~~/services/RecommendationLinks";
+import { RecommendationAwaitRegeneration } from "~~/services/RecommendationRegeneration";
 
 const CELL_REQUEST_TIMEOUT_MS = 15000;
 
@@ -504,6 +505,7 @@ export default {
     },
     async regenerateRecommendation() {
       this.regenerating = true;
+      const previousGeneratedAt = this.recommendationGeneratedAt;
       try {
         const url = `${SERVER_URL}/recommendation/regenerate`;
         const response = await axios.post(
@@ -511,8 +513,25 @@ export default {
           {},
           await AuthService.getAuthHeader(),
         );
+        // A synchronous server (rolling deploy) answers 200 with the cached
+        // recommendation; the asynchronous server answers 202 {started} and
+        // regenerates in the background.
         if (response.data && response.data.generatedAt) {
           this.recommendation = response.data;
+          this.recommendationGeneratedAt = response.data.generatedAt;
+        } else {
+          await RecommendationAwaitRegeneration(async () => {
+            const poll = await axios.get(`${SERVER_URL}/recommendation`, {
+              ...(await this.authHeader()),
+              timeout: CELL_REQUEST_TIMEOUT_MS,
+            });
+            const generatedAt = poll.data?.generatedAt ?? null;
+            if (generatedAt && generatedAt !== previousGeneratedAt) {
+              this.recommendation = poll.data;
+              this.recommendationGeneratedAt = generatedAt;
+            }
+            return generatedAt;
+          }, previousGeneratedAt);
         }
       } catch (err) {
         // silently ignore

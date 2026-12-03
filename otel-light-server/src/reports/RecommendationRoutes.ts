@@ -3,10 +3,17 @@ import {
   AuthHasScope,
   AuthMustBeAdmin,
 } from "@devopsplaybook.io/common-utils";
+import { OTelLogger } from "../OTelContext";
+import {
+  ScheduledJobOverlapWaitMinutes,
+  ScheduledJobRunExclusive,
+} from "../ScheduledJobs";
 import {
   RecommendationGenerate,
   RecommendationGetCached,
 } from "./Recommendation";
+
+const logger = OTelLogger().createModuleLogger("RecommendationRoutes");
 
 // The cached payload and the LLM text include log totals, per-severity
 // counts and top error messages: both the `traces` and `logs` scopes are
@@ -41,9 +48,17 @@ export class RecommendationRoutes {
       } catch {
         return;
       }
-      await RecommendationGenerate();
-      const cached = await RecommendationGetCached();
-      return res.status(200).send(cached);
+      // Generation can take up to LLM_RECOMMENDATION_TIMEOUT_SECONDS: accept
+      // and run in the background, serialized with the scheduled jobs and
+      // other admin-triggered regenerations. Clients poll GET /api/recommendation.
+      void ScheduledJobRunExclusive(
+        "llm-recommendation-regenerate",
+        RecommendationGenerate,
+        ScheduledJobOverlapWaitMinutes(),
+      ).catch((err) =>
+        logger.error(`Failed to regenerate recommendation: ${err.message}`),
+      );
+      return res.status(202).send({ started: true });
     });
   }
 }
