@@ -489,6 +489,73 @@ describe("SQL-level integration (sqlite)", () => {
         "1.0",
         "escape-svc:1.0 esc-tr-keep escapepctX100",
       );
+      // Orphan-cleanup regression: a trace whose root started before the 24h
+      // lookback but still has a recent child must be kept (long-running or
+      // backfilled root). A true orphan (no root anywhere, latest span past
+      // the 1h grace) must be deleted. A rootless trace whose latest span is
+      // inside the grace window must be kept (its root may still arrive).
+      const orphanService = "orphan-svc";
+      const nsPerHour = 3_600 * 1_000_000_000;
+      await insertTrace(
+        "long-tr",
+        "long-tr-child",
+        "long-tr-root",
+        "long-op",
+        nowNs - 2 * nsPerHour,
+        nowNs - 2 * nsPerHour + 1_000_000_000,
+        0,
+        orphanService,
+        "1.0",
+        "orphan-svc:1.0 long-tr-child",
+      );
+      await insertTrace(
+        "long-tr",
+        "long-tr-root",
+        null,
+        "long-op",
+        nowNs - 30 * nsPerHour,
+        nowNs - 30 * nsPerHour + 1_000_000_000,
+        0,
+        orphanService,
+        "1.0",
+        "orphan-svc:1.0 long-tr-root",
+      );
+      await insertTrace(
+        "orph-tr",
+        "orph-tr-1",
+        "ghost",
+        "orph-op",
+        nowNs - 3 * nsPerHour,
+        nowNs - 3 * nsPerHour + 1_000_000_000,
+        0,
+        orphanService,
+        "1.0",
+        "orphan-svc:1.0 orph-tr-1",
+      );
+      await insertTrace(
+        "orph-tr",
+        "orph-tr-2",
+        "ghost",
+        "orph-op",
+        nowNs - 2 * nsPerHour,
+        nowNs - 2 * nsPerHour + 1_000_000_000,
+        0,
+        orphanService,
+        "1.0",
+        "orphan-svc:1.0 orph-tr-2",
+      );
+      await insertTrace(
+        "grace-tr",
+        "grace-tr-a",
+        "ghost",
+        "grace-op",
+        nowNs - 30 * 60 * 1_000_000_000,
+        nowNs - 30 * 60 * 1_000_000_000 + 1_000_000_000,
+        0,
+        orphanService,
+        "1.0",
+        "orphan-svc:1.0 grace-tr-a",
+      );
       await runSql("INSERT INTO settings (category, content) VALUES (?, ?)", [
         "signal-cleanup-rules",
         JSON.stringify({
@@ -538,10 +605,32 @@ describe("SQL-level integration (sqlite)", () => {
       // Retention: the 48h-old unscoped trace was deleted, the fresh one kept;
       // the scoped rule deleted only its service's trace (sco-tr-keep stays);
       // the literal `%` pattern matched only esc-tr-old (not esc-tr-keep).
+      // Orphan cleanup kept long-tr (root before the lookback, recent child)
+      // and grace-tr (inside the 1h grace) and deleted the true orphan orph-tr.
       const traceIds = (
         await query("SELECT traceId FROM traces ORDER BY traceId", [])
       ).map((row) => row.traceId);
-      expect(traceIds).toEqual(["esc-tr-keep", "maint-tr-fresh", "sco-tr-keep"]);
+      expect(traceIds).toEqual([
+        "esc-tr-keep",
+        "grace-tr",
+        "long-tr",
+        "long-tr",
+        "maint-tr-fresh",
+        "sco-tr-keep",
+      ]);
+
+      // Orphan cleanup is exact: 5 orphan-svc spans seeded, the 2 true-orphan
+      // rows deleted, the long-running (2) and grace-protected (1) kept. Raw
+      // rows and the rollup decrement must agree (a buggy delete would leave 1).
+      const orphanRaw = await query(
+        "SELECT COUNT(*) AS c FROM traces WHERE serviceName = ?",
+        ["orphan-svc"],
+      );
+      expect(Number(orphanRaw[0].c)).toBe(3);
+      const orphanRollup = (await SignalRollupsGetAllCounts()).find(
+        (row) => row.signalType === "traces" && row.serviceName === "orphan-svc",
+      );
+      expect(orphanRollup?.count).toBe(3);
 
       // Compression keeps one row per series (name/service/version/type/
       // attributes) per minute bucket: dup-metric collapses 3 -> 1, while the
