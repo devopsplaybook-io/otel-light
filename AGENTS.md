@@ -12,7 +12,7 @@ The repository is a monorepo with three components:
 | ------------------- | ------------------------------------ | ---- | ------------------------------------------------------------------ |
 | `otel-light-server` | Node.js + Fastify + TypeScript       | 8080 | API server: OTLP ingestion, analytics, auth, maintenance           |
 | `otel-light-web`    | Nuxt 4.7.1 (Vue 3)                   | 3000 | Static frontend (pre-rendered, served by the server)               |
-| `otel-light-proxy`  | Traefik v2.11.64 (pre-compiled binary) | 9012 | Dev reverse proxy: routes `/api/` and `/v1/` to server, `/` to web |
+| `otel-light-proxy`  | Traefik v2.11.66 (pre-compiled binary) | 9012 | Dev reverse proxy: routes `/api/` and `/v1/` to server, `/` to web |
 
 In production, all three run inside a single Docker container. The server serves the pre-built web assets via `@fastify/static`, eliminating the need for the proxy. The proxy is only used in local development with PM2.
 
@@ -160,7 +160,7 @@ Migrations are in `sql/{sqlite|postgres}/init-NNNN.sql` (0000-0019). The `metada
 
 ```bash
 cd otel-light-server
-npm install          # installs @devopsplaybook.io/common-utils from npm (^2.9.2)
+npm install          # installs @devopsplaybook.io/common-utils from npm (^2.18.1)
 npm run build        # tsc → dist/ + type-check of spec files (tsconfig.spec.json --noEmit)
 npm run lint         # oxlint src (recommended preset)
 npm run test         # jest --coverage (@swc/jest transform, v8 coverage provider)
@@ -339,4 +339,5 @@ Key config fields (in addition to those inherited from ConfigBase):
 - **Ingestion normalization and limits**: Traces/logs routes normalize ids (50 chars), names/service values (2000), keywords (4000) and log text (65,536) before binding, reject non-finite/out-of-range timestamps and report rejects in `partialSuccess` (`rejectedSpans` / `rejectedLogRecords`). `attributes`/`rawSpan`/`rawMetric` stay raw JSON and are bounded only by `INGESTION_BODY_LIMIT_BYTES` and retention. Do not add validation that could throw on a single record and abort the whole batch.
 - **Restart-only settings**: body limits, rate limits, `API_TRUST_PROXY`, `CORS_POLICY_ORIGIN`, database settings, analytics init values and the scheduled-job/refresh intervals are captured at startup (route registration, `*Init` functions, timers). Changing them in `config.json` has no effect until a restart/rollout. The full list is in the README "Settings applied at startup" section — keep it in sync when adding startup-captured settings.
 - **Shipped dependency audit**: `@fastify/static` v10 pinned `glob ^13`, whose `minimatch` advisory is fixed in `glob 14`; v11 depends on `glob ^14` itself and `package.json` keeps the scoped `overrides` entry `"@fastify/static": { "glob": "^14.0.3" }`. Keep the CI audit gate (`audit_enabled: true`) and re-check `npm audit --omit=dev` when upgrading. Do not add `minimatch` back as a direct dependency (nothing imports it).
+- **Build-time `tar` is allowlisted, not fixable**: the web audit path is `nuxt → nitropack → @vercel/nft → @mapbox/node-pre-gyp → tar ^7`, and every `node-tar` advisory in the tree is only fixed in `tar >= 8.0.2` while 7.5.24 is the last 7.x release. `node-pre-gyp` 2.0.3 pipes a Node stream into `tar.extract()` and passes a callback to `tar.create()`, both of which tar 8 removed, so an `overrides` entry on `tar` would break the prebuild download at install time — do not add one. Those advisories stay in `.github/audit-allowlist.json` (runtime scope, expiring 2027-01-15); re-check whether upstream `node-pre-gyp` moved to `tar ^8` before the expiry and drop the entries then.
 - **Static dotfiles are not served**: `@fastify/static` v11 changed the `dotfiles` default from `allow` to `ignore`, so a request for a dotfile under `web/` no longer returns the file (it falls through to the SPA `index.html` handler). The pre-rendered output ships no dotfiles; pass `dotfiles: "allow"` explicitly if a deployment ever needs to serve one (for example `/.well-known/...`).
