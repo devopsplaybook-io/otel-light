@@ -151,6 +151,30 @@
       "expires": "2027-01-15",
       "reason": "tar is only pulled in at build time by Nuxt/Nitro (through @vercel/nft -> @mapbox/node-pre-gyp); it is never part of the shipped static output. Upstream @mapbox/node-pre-gyp 2.0.3 pins tar ^7, so the fixed 8.x line cannot be adopted safely yet; tracked by a follow-up dependency-update task.",
       "owner": "devopsplaybook-io"
+    },
+    {
+      "id": "GHSA-9239-v992-p74f",
+      "package": "tar",
+      "scope": "runtime",
+      "expires": "2027-01-15",
+      "reason": "node-tar DoS via unbounded memory allocation, fixed only in tar >= 8.0.2. tar is build-time only (Nuxt/Nitro -> @vercel/nft -> @mapbox/node-pre-gyp) and never part of the shipped static output. @mapbox/node-pre-gyp 2.0.3 pins tar ^7 and pipes a Node.js stream into tar.extract(), which tar 8 removed, so an override to 8.x breaks the prebuild download at install time; raise again when node-pre-gyp moves to tar ^8.",
+      "owner": "devopsplaybook-io"
+    },
+    {
+      "id": "GHSA-5qxq-cgm8-6j7r",
+      "package": "tar",
+      "scope": "runtime",
+      "expires": "2027-01-15",
+      "reason": "node-tar async-extract quadratic getDirs DoS, fixed only in tar >= 8.0.2. tar is build-time only (Nuxt/Nitro -> @vercel/nft -> @mapbox/node-pre-gyp) and never part of the shipped static output. @mapbox/node-pre-gyp 2.0.3 pins tar ^7 and pipes a Node.js stream into tar.extract(), which tar 8 removed, so an override to 8.x breaks the prebuild download at install time; raise again when node-pre-gyp moves to tar ^8.",
+      "owner": "devopsplaybook-io"
+    },
+    {
+      "id": "GHSA-343g-5v7x-x325",
+      "package": "tar",
+      "scope": "runtime",
+      "expires": "2027-01-15",
+      "reason": "node-tar uncapped linkpath quadratic getDirs OOM DoS, fixed only in tar >= 8.0.2. tar is build-time only (Nuxt/Nitro -> @vercel/nft -> @mapbox/node-pre-gyp) and never part of the shipped static output. @mapbox/node-pre-gyp 2.0.3 pins tar ^7 and pipes a Node.js stream into tar.extract(), which tar 8 removed, so an override to 8.x breaks the prebuild download at install time; raise again when node-pre-gyp moves to tar ^8.",
+      "owner": "devopsplaybook-io"
     }
   ]
 }
