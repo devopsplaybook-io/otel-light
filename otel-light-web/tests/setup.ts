@@ -1,3 +1,11 @@
+import { beforeEach } from "vitest";
+import { clearConfigEnvironment } from "@devopsplaybook.io/common-utils/test-environment";
+
+clearConfigEnvironment();
+beforeEach(() => {
+  clearConfigEnvironment();
+});
+
 // Nuxt auto-imports these Pinia helpers into the app; store modules reference
 // them directly, so expose them on the global scope for Vitest as well.
 import { acceptHMRUpdate, defineStore } from "pinia";
