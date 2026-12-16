@@ -1,6 +1,6 @@
 {
   "name": "otel-light-server",
-  "version": "0.24.1",
+  "version": "0.25.0",
   "author": "",
   "license": "MIT",
   "scripts": {
@@ -13,9 +13,9 @@
     "dev:test": "NODE_ENV=dev jest --watch --config='jest.config.js'"
   },
   "dependencies": {
-    "@devopsplaybook.io/common-utils": "^2.18.1",
-    "@devopsplaybook.io/otel-utils": "^1.17.2",
-    "@devopsplaybook.io/otel-utils-fastify": "^1.14.2",
+    "@devopsplaybook.io/common-utils": "^2.24.0",
+    "@devopsplaybook.io/otel-utils": "^1.22.0",
+    "@devopsplaybook.io/otel-utils-fastify": "^1.15.0",
     "@fastify/compress": "^9.4.2",
     "@fastify/cors": "^11.4.3",
     "@fastify/rate-limit": "^11.3.0",
