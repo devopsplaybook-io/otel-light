@@ -15,6 +15,8 @@ import {
   AnalyticsStatsGetSampleCap,
 } from "./AnalyticsStatsCache";
 import { DbUtilsGetType } from "../utils-std-ts/DbUtils";
+import { OTelRequestSpan, OTelTracer } from "../OTelContext";
+import { Span } from "@opentelemetry/sdk-trace";
 import {
   AnalyticsFiltersAttributesSql,
   AnalyticsFiltersDurationSql,
@@ -193,6 +195,14 @@ function buildTracesRootsFilter(
     includePercentiles,
     filters,
   };
+}
+
+function startPhaseSpan(req: unknown, name: string): Span | undefined {
+  const tracer = OTelTracer();
+  if (!tracer) {
+    return undefined;
+  }
+  return tracer.startSpan(name, OTelRequestSpan(req));
 }
 
 function percentileOf(
@@ -397,10 +407,12 @@ export class AnalyticsStatsRoutes {
         return;
       }
 
+      const rootFilterSpan = startPhaseSpan(req, "TracesStatsRootFilter");
       const dbType = DbUtilsGetType();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const rootsParams: any[] = [];
       const filter = buildTracesRootsFilter(dbType, req.query, rootsParams);
+      rootFilterSpan?.end();
       if ("error" in filter) {
         return res.status(400).send({ error: filter.error });
       }
@@ -429,7 +441,9 @@ export class AnalyticsStatsRoutes {
         "stats",
         AnalyticsFiltersFingerprint(filters),
       );
+      const cacheGetSpan = startPhaseSpan(req, "TracesStatsCacheGet");
       const cached = AnalyticsStatsCacheGet(cacheKey);
+      cacheGetSpan?.end();
       if (cached) {
         return res.status(200).send(cached);
       }
@@ -437,10 +451,22 @@ export class AnalyticsStatsRoutes {
       const statusCodeVarIdx = rootsParams.length + 1;
       const allParams = [...rootsParams, SpanStatusCode.ERROR];
 
-      const rawRows = await DbUtilsNoTelemetryQuerySQL(
-        SQL_QUERIES.TRACES_STATS(rootsWhere, statusCodeVarIdx)[dbType],
-        allParams,
-      );
+      const aggregateSpan = startPhaseSpan(req, "TracesStatsAggregate");
+      let rawRows;
+      try {
+        rawRows = await DbUtilsNoTelemetryQuerySQL(
+          SQL_QUERIES.TRACES_STATS(rootsWhere, statusCodeVarIdx)[dbType],
+          allParams,
+        );
+      } catch (err) {
+        aggregateSpan?.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: (err as Error)?.message,
+        });
+        throw err;
+      } finally {
+        aggregateSpan?.end();
+      }
 
       // Deterministic, bounded stride sample of full-trace durations (same
       // measure as avgDuration) for the percentiles, grouped like the web
@@ -455,17 +481,31 @@ export class AnalyticsStatsRoutes {
         0,
       );
       if (includePercentiles && totalTraces > 0) {
-        const stride = Math.max(
-          1,
-          Math.ceil(totalTraces / AnalyticsStatsGetSampleCap()),
+        const sampleCap = AnalyticsStatsGetSampleCap();
+        const stride = Math.max(1, Math.ceil(totalTraces / sampleCap));
+        const sampleSpan = startPhaseSpan(
+          req,
+          "TracesStatsPercentileSample",
         );
-        const sampleRows = await DbUtilsNoTelemetryQuerySQL(
-          SQL_QUERIES.TRACES_DURATION_SAMPLE(
-            rootsWhere,
-            rootsParams.length + 1,
-          )[dbType],
-          [...rootsParams, stride],
-        );
+        let sampleRows;
+        try {
+          sampleRows = await DbUtilsNoTelemetryQuerySQL(
+            SQL_QUERIES.TRACES_DURATION_SAMPLE(
+              rootsWhere,
+              rootsParams.length + 1,
+              rootsParams.length + 2,
+            )[dbType],
+            [...rootsParams, stride, sampleCap],
+          );
+        } catch (err) {
+          sampleSpan?.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: (err as Error)?.message,
+          });
+          throw err;
+        } finally {
+          sampleSpan?.end();
+        }
         for (const row of sampleRows) {
           const key = [row.serviceName || "", row.serviceVersion || "", row.name || ""].join("||");
           if (!sampleDurations[key]) sampleDurations[key] = [];
@@ -500,7 +540,9 @@ export class AnalyticsStatsRoutes {
         groups: await AnalyticsUtilsCompressJson(groups, "gzip"),
         compressed: true,
       };
+      const cacheSetSpan = startPhaseSpan(req, "TracesStatsCacheSet");
       AnalyticsStatsCacheSet(cacheKey, payload);
+      cacheSetSpan?.end();
       return res.status(200).send(payload);
     });
 
@@ -516,10 +558,12 @@ export class AnalyticsStatsRoutes {
         return;
       }
 
+      const rootFilterSpan = startPhaseSpan(req, "TracesSummaryRootFilter");
       const dbType = DbUtilsGetType();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const rootsParams: any[] = [];
       const filter = buildTracesRootsFilter(dbType, req.query, rootsParams);
+      rootFilterSpan?.end();
       if ("error" in filter) {
         return res.status(400).send({ error: filter.error });
       }
@@ -548,7 +592,9 @@ export class AnalyticsStatsRoutes {
         "summary",
         AnalyticsFiltersFingerprint(filters),
       );
+      const cacheGetSpan = startPhaseSpan(req, "TracesSummaryCacheGet");
       const cached = AnalyticsStatsCacheGet(cacheKey);
+      cacheGetSpan?.end();
       if (cached) {
         return res.status(200).send(cached);
       }
@@ -562,10 +608,22 @@ export class AnalyticsStatsRoutes {
           ? [SpanStatusCode.ERROR, ...rootsParams]
           : [...rootsParams, SpanStatusCode.ERROR];
 
-      const rawRows = await DbUtilsNoTelemetryQuerySQL(
-        SQL_QUERIES.TRACES_SUMMARY(rootsWhere, statusCodeVarIdx)[dbType],
-        summaryParams,
-      );
+      const aggregateSpan = startPhaseSpan(req, "TracesSummaryAggregate");
+      let rawRows;
+      try {
+        rawRows = await DbUtilsNoTelemetryQuerySQL(
+          SQL_QUERIES.TRACES_SUMMARY(rootsWhere, statusCodeVarIdx)[dbType],
+          summaryParams,
+        );
+      } catch (err) {
+        aggregateSpan?.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: (err as Error)?.message,
+        });
+        throw err;
+      } finally {
+        aggregateSpan?.end();
+      }
 
       // Root spans are the trace itself here: nbErrors counts root-span
       // errors and avgDuration is the root span duration, so no all-spans
@@ -582,14 +640,29 @@ export class AnalyticsStatsRoutes {
         const stride = Math.max(1, Math.ceil(totalTraces / sampleCap));
         const strideVarIdx = rootsParams.length + 1;
         const limitVarIdx = rootsParams.length + 2;
-        const sampleRows = await DbUtilsNoTelemetryQuerySQL(
-          SQL_QUERIES.TRACES_SUMMARY_DURATION_SAMPLE(
-            rootsWhere,
-            strideVarIdx,
-            limitVarIdx,
-          )[dbType],
-          [...rootsParams, stride, sampleCap],
+        const sampleSpan = startPhaseSpan(
+          req,
+          "TracesSummaryPercentileSample",
         );
+        let sampleRows;
+        try {
+          sampleRows = await DbUtilsNoTelemetryQuerySQL(
+            SQL_QUERIES.TRACES_SUMMARY_DURATION_SAMPLE(
+              rootsWhere,
+              strideVarIdx,
+              limitVarIdx,
+            )[dbType],
+            [...rootsParams, stride, sampleCap],
+          );
+        } catch (err) {
+          sampleSpan?.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: (err as Error)?.message,
+          });
+          throw err;
+        } finally {
+          sampleSpan?.end();
+        }
         for (const row of sampleRows) {
           const key = [
             row.serviceName || "",
@@ -631,7 +704,9 @@ export class AnalyticsStatsRoutes {
         groups: await AnalyticsUtilsCompressJson(groups, "gzip"),
         compressed: true,
       };
+      const cacheSetSpan = startPhaseSpan(req, "TracesSummaryCacheSet");
       AnalyticsStatsCacheSet(cacheKey, payload);
+      cacheSetSpan?.end();
       return res.status(200).send(payload);
     });
   }
@@ -656,77 +731,62 @@ const SQL_QUERIES = {
       GROUP BY severity, bucketIdx
       ORDER BY bucketIdx`,
   }),
-  // Deterministic stride sample of per-trace durations (MAX(endTime) −
+  // Deterministic, bounded sample of per-trace durations (MAX(endTime) −
   // MIN(startTime), the same measure as avgDuration) reused for the P90/P95
-  // percentiles. Rows are ranked on stable keys and every `stride`-th one is
-  // kept: bounded work, identical results for identical requests (no RANDOM),
-  // and at most `cap` rows because stride = ceil(traceCount / cap). The stride
-  // placeholder is the last bound parameter (after rootsWhere).
-  TRACES_DURATION_SAMPLE: (rootsWhere: string, strideParamIdx: number) => ({
+  // percentiles. Root spans are sampled first with the same hash/rowid stride
+  // as TRACES_SUMMARY_DURATION_SAMPLE (at most `cap` rows) and only the spans
+  // of those sampled traceIds are joined for the whole-trace bounds: bounded
+  // work, identical results for identical requests (no RANDOM). The stride
+  // and limit placeholders are the last bound parameters (after rootsWhere).
+  TRACES_DURATION_SAMPLE: (
+    rootsWhere: string,
+    strideParamIdx: number,
+    limitParamIdx: number,
+  ) => ({
     postgres: `
-      WITH roots AS (
+      WITH sampled_roots AS MATERIALIZED (
         SELECT "traceId", "name", "serviceName", "serviceVersion"
         FROM traces
         WHERE ${rootsWhere}
+          AND (abs(hashtext("traceId" || ':' || "spanId")::bigint) % $${strideParamIdx}) = 0
+        LIMIT $${limitParamIdx}
       ),
       trace_durations AS (
         SELECT t."traceId",
                MIN(t."startTime") AS "startTime",
                MAX(t."endTime") AS "endTime"
         FROM traces t
-        JOIN roots r ON r."traceId" = t."traceId"
+        JOIN sampled_roots r ON r."traceId" = t."traceId"
         GROUP BY t."traceId"
-      ),
-      ranked AS (
-        SELECT d."startTime",
-               d."endTime",
-               r."name",
-               r."serviceName",
-               r."serviceVersion",
-               ROW_NUMBER() OVER (
-                 ORDER BY d."startTime", d."traceId", r."serviceName", r."name"
-               ) AS rn
-        FROM trace_durations d
-        JOIN roots r ON r."traceId" = d."traceId"
       )
-      SELECT "name",
-             "serviceName",
-             "serviceVersion",
-             ("endTime" - "startTime") AS "duration"
-      FROM ranked
-      WHERE (rn - 1) % $${strideParamIdx} = 0`,
+      SELECT r."name",
+             r."serviceName",
+             r."serviceVersion",
+             (d."endTime" - d."startTime") AS "duration"
+      FROM trace_durations d
+      JOIN sampled_roots r ON r."traceId" = d."traceId"`,
     sqlite: `
-      WITH roots AS (
+      WITH sampled_roots AS MATERIALIZED (
         SELECT traceId, name, serviceName, serviceVersion
         FROM traces
         WHERE ${rootsWhere}
+          AND (rowid % ?) = 0
+        LIMIT ?
       ),
       trace_durations AS (
         SELECT t.traceId,
                MIN(t.startTime) AS startTime,
                MAX(t.endTime) AS endTime
         FROM traces t
-        JOIN roots r ON r.traceId = t.traceId
+        JOIN sampled_roots r ON r.traceId = t.traceId
         GROUP BY t.traceId
-      ),
-      ranked AS (
-        SELECT d.startTime,
-               d.endTime,
-               r.name,
-               r.serviceName,
-               r.serviceVersion,
-               ROW_NUMBER() OVER (
-                 ORDER BY d.startTime, d.traceId, r.serviceName, r.name
-               ) AS rn
-        FROM trace_durations d
-        JOIN roots r ON r.traceId = d.traceId
       )
-      SELECT name,
-             serviceName,
-             serviceVersion,
-             (endTime - startTime) AS duration
-      FROM ranked
-      WHERE (rn - 1) % ? = 0`,
+      SELECT r.name,
+             r.serviceName,
+             r.serviceVersion,
+             (d.endTime - d.startTime) AS duration
+      FROM trace_durations d
+      JOIN sampled_roots r ON r.traceId = d.traceId`,
   }),
   // Root-span-only aggregate: total traces and root-span errors per
   // (serviceName, serviceVersion, name). One GROUP BY over the rows matched
@@ -785,7 +845,7 @@ const SQL_QUERIES = {
   }),
   TRACES_STATS: (rootsWhere: string, statusCodeVarIdx: number) => ({
     postgres: `
-      WITH roots AS (
+      WITH roots AS MATERIALIZED (
         SELECT "traceId", "name", "serviceName", "serviceVersion"
         FROM traces
         WHERE ${rootsWhere}
@@ -811,7 +871,7 @@ const SQL_QUERIES = {
       GROUP BY r."name", r."serviceName", r."serviceVersion"
       ORDER BY "traceCount" DESC`,
     sqlite: `
-      WITH roots AS (
+      WITH roots AS MATERIALIZED (
         SELECT traceId, name, serviceName, serviceVersion
         FROM traces
         WHERE ${rootsWhere}

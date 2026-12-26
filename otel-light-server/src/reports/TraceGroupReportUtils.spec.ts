@@ -1,53 +1,71 @@
-// ---------------------------------------------------------------------------
-// Mocks
-// ---------------------------------------------------------------------------
-jest.mock("../utils-std-ts/DbUtils", () => ({
-  DbUtilsGetType: jest.fn(),
-}));
+import { BuildTraceGroupReportSeries } from "./TraceGroupReportUtils";
 
-// ---------------------------------------------------------------------------
-// Imports
-// ---------------------------------------------------------------------------
-import { DbUtilsGetType } from "../utils-std-ts/DbUtils";
-import { BuildGroupFilterCTE } from "./TraceGroupReportUtils";
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-describe("BuildGroupFilterCTE", () => {
-  beforeEach(() => {
-    (DbUtilsGetType as jest.Mock).mockReset();
-  });
-
-  it("returns an always-false CTE with no parameters for an empty group list", () => {
-    (DbUtilsGetType as jest.Mock).mockReturnValue("sqlite");
-    expect(BuildGroupFilterCTE([])).toEqual({
-      cte: "SELECT NULL AS svc, NULL AS nm WHERE 1=0",
-      params: [],
-    });
-  });
-
-  it("builds sqlite rows with ? placeholders and ordered parameters", () => {
-    (DbUtilsGetType as jest.Mock).mockReturnValue("sqlite");
-    const result = BuildGroupFilterCTE([
-      { serviceName: "svc1", name: "name1" },
-      { serviceName: "svc2", name: "name2" },
-    ]);
-    expect(result.cte).toBe(
-      "SELECT ? AS svc, ? AS nm UNION ALL SELECT ? AS svc, ? AS nm",
+describe("BuildTraceGroupReportSeries", () => {
+  it("sums daily counts per group and returns the top N in metric order", () => {
+    const series = BuildTraceGroupReportSeries(
+      [
+        { serviceName: "svc-a", name: "op", bucket: 200, value: 2 },
+        { serviceName: "svc-a", name: "op", bucket: 100, value: 3 },
+        { serviceName: "svc-b", name: "op", bucket: 100, value: 6 },
+        { serviceName: "svc-c", name: "op", bucket: 100, value: 4 },
+      ],
+      2,
+      "sum",
     );
-    expect(result.params).toEqual(["svc1", "name1", "svc2", "name2"]);
+
+    expect(series).toEqual([
+      {
+        serviceName: "svc-b",
+        name: "op",
+        dataPoints: [{ bucket: 100, value: 6 }],
+      },
+      {
+        serviceName: "svc-a",
+        name: "op",
+        dataPoints: [
+          { bucket: 100, value: 3 },
+          { bucket: 200, value: 2 },
+        ],
+      },
+    ]);
   });
 
-  it("numbers postgres placeholders per group", () => {
-    (DbUtilsGetType as jest.Mock).mockReturnValue("postgres");
-    const result = BuildGroupFilterCTE([
-      { serviceName: "svc1", name: "name1" },
-      { serviceName: "svc2", name: "name2" },
-    ]);
-    expect(result.cte).toBe(
-      "SELECT $1 AS svc, $2 AS nm UNION ALL SELECT $3 AS svc, $4 AS nm",
+  it("uses the maximum daily duration as the period metric for max aggregation", () => {
+    const series = BuildTraceGroupReportSeries(
+      [
+        { serviceName: "svc-a", name: "op", bucket: 100, value: 1.5 },
+        { serviceName: "svc-a", name: "op", bucket: 200, value: 0.25 },
+        { serviceName: "svc-b", name: "op", bucket: 100, value: 2.0 },
+      ],
+      5,
+      "max",
     );
-    expect(result.params).toEqual(["svc1", "name1", "svc2", "name2"]);
+
+    expect(series[0].serviceName).toBe("svc-b");
+    expect(series[1].dataPoints).toEqual([
+      { bucket: 100, value: 1.5 },
+      { bucket: 200, value: 0.25 },
+    ]);
+  });
+
+  it("breaks ties deterministically by serviceName then name", () => {
+    const series = BuildTraceGroupReportSeries(
+      [
+        { serviceName: "svc-b", name: "beta", bucket: 1, value: 5 },
+        { serviceName: "svc-a", name: "zeta", bucket: 1, value: 5 },
+        { serviceName: "svc-a", name: "alpha", bucket: 1, value: 5 },
+      ],
+      3,
+      "sum",
+    );
+
+    expect(series.map((entry) => `${entry.serviceName}/${entry.name}`)).toEqual(
+      ["svc-a/alpha", "svc-a/zeta", "svc-b/beta"],
+    );
+  });
+
+  it("returns an empty series for no rows", () => {
+    expect(BuildTraceGroupReportSeries([], 5, "sum")).toEqual([]);
+    expect(BuildTraceGroupReportSeries([], 5, "max")).toEqual([]);
   });
 });

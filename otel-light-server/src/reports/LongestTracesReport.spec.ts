@@ -111,4 +111,50 @@ describe("Longest traces report sub-second durations (M8)", () => {
     expect(series?.dataPoints[0].value).toBeCloseTo(0.5, 6);
     expect(series?.dataPoints[0].value).toBeGreaterThan(0);
   });
+
+  it("ranks groups by max daily duration with deterministic tie-breaks", async () => {
+    const nowNs = Date.now() * 1_000_000;
+    const dayNs = 86_400_000_000_000;
+    const newer = nowNs - 2 * 3_600_000_000_000;
+    const older = newer - dayNs;
+    const insert = (traceId: string, svc: string, name: string, start: number, durationNs: number) =>
+      DbUtilsExecSQL(
+        testSpan(),
+        'INSERT INTO traces ("traceId", "spanId", "parentSpanId", "name", "serviceName", "serviceVersion", "startTime", "endTime", "statusCode", "attributes", "rawSpan", "keywords") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+        [
+          traceId,
+          `${traceId}-root`,
+          null,
+          name,
+          svc,
+          "1.0",
+          start,
+          start + durationNs,
+          0,
+          "[]",
+          "{}",
+          `${svc}:1.0 ${name}`,
+        ],
+      );
+    await insert("long-1", "longest-svc", "slow-op", newer, 2_000_000_000);
+    await insert("long-2", "longest-svc", "slow-op", older, 1_000_000_000);
+    await insert("tie-a", "tie-svc-a", "op", newer, 1_000_000_000);
+    await insert("tie-b", "tie-svc-b", "op", newer, 1_000_000_000);
+
+    await LongestTracesReportGenerate();
+    const report = await LongestTracesReportGetCached();
+    expect(report?.series.map((s) => `${s.serviceName}/${s.name}`)).toEqual([
+      "longest-svc/slow-op",
+      "tie-svc-a/op",
+      "tie-svc-b/op",
+      "subsecond-svc/fast-op",
+    ]);
+    expect(report?.series[0].dataPoints.map((p) => p.value)).toEqual([1, 2]);
+    expect(
+      report!.series[0].dataPoints[1].bucket -
+        report!.series[0].dataPoints[0].bucket,
+    ).toBe(dayNs);
+    expect(report?.series[1].dataPoints[0].value).toBeCloseTo(1, 6);
+    expect(report?.series[2].dataPoints[0].value).toBeCloseTo(1, 6);
+  });
 });

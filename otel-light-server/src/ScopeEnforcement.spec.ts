@@ -14,6 +14,27 @@ jest.mock("@devopsplaybook.io/common-utils", () => ({
   AuthMustBeAdmin: jest.fn(),
 }));
 
+jest.mock("./OTelContext", () => {
+  const span = {
+    end: jest.fn(),
+    setStatus: jest.fn(),
+    addEvent: jest.fn(),
+    setAttribute: jest.fn(),
+    setAttributes: jest.fn(),
+  };
+  const moduleLogger = {
+    debug: jest.fn(),
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+  };
+  return {
+    OTelLogger: () => ({ createModuleLogger: () => moduleLogger }),
+    OTelTracer: () => ({ startSpan: () => span }),
+    OTelRequestSpan: () => span,
+  };
+});
+
 jest.mock("./utils-std-ts/DbUtilsNoTelemetry", () => ({
   DbUtilsNoTelemetryQuerySQL: jest.fn(),
 }));

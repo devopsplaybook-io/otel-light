@@ -79,7 +79,11 @@ import { AnalyticsLogsRoutes } from "./analytics/AnalyticsLogsRoutes";
 import { AnalyticsStatsRoutes } from "./analytics/AnalyticsStatsRoutes";
 import { AnalyticsTracesRoutes } from "./analytics/AnalyticsTracesRoutes";
 import { SettingsRoutes } from "./settings/SettingsRoutes";
-import { CLEANUP_RUN_STATUS_CATEGORY, MaintenanceInit } from "./Maintenance";
+import {
+  CLEANUP_RUN_STATUS_CATEGORY,
+  MaintenanceDeleteOrphanTraces,
+  MaintenanceInit,
+} from "./Maintenance";
 import { MaintenanceFormatRetentionPattern } from "./Maintenance";
 import { AnalyticsStatsInit } from "./analytics/AnalyticsStatsCache";
 import { SignalUtilsInit } from "./v1/SignalUtils";
@@ -271,12 +275,12 @@ describe("SQL-level integration (sqlite)", () => {
   // Migrations
   // =========================================================================
   describe("Database migrations", () => {
-    it("applies all migrations up to version 19 and creates the rollup, saved-view, alert and token tables", async () => {
+    it("applies all migrations up to version 20 and creates the rollup, saved-view, alert and token tables", async () => {
       const versionRows = await query(
         "SELECT MAX(value) AS maxVersion FROM metadata WHERE type = 'db_version'",
         [],
       );
-      expect(Number(versionRows[0].maxVersion)).toBe(19);
+      expect(Number(versionRows[0].maxVersion)).toBe(20);
 
       const tableRows = await query(
         "SELECT name FROM sqlite_master WHERE type = 'table'",
@@ -320,11 +324,24 @@ describe("SQL-level integration (sqlite)", () => {
         "idx_saved_views_user",
       ]);
 
-      const summaryIndexRows = await query(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_traces_stats_summary'",
+      const allIndexRows = await query(
+        "SELECT name FROM sqlite_master WHERE type = 'index'",
         [],
       );
-      expect(summaryIndexRows.length).toBe(1);
+      const allIndexNames = allIndexRows.map((row) => row.name);
+      expect(allIndexNames).toEqual(
+        expect.arrayContaining([
+          "idx_traces_root_cover",
+          "idx_traces_root_by_traceid",
+          "idx_traces_trace_aggregates",
+          "idx_traces_time_trace_status",
+          "idx_metrics_service_covering",
+        ]),
+      );
+      // Superseded indexes are dropped by init-0020.
+      expect(allIndexNames).not.toContain("idx_traces_stats_summary");
+      expect(allIndexNames).not.toContain("idx_traces_rootspan_time");
+      expect(allIndexNames).not.toContain("idx_traces_traceid_starttime");
 
       const loginCodeIndexRows = await query(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'users_login_codes_%'",
@@ -746,6 +763,51 @@ describe("SQL-level integration (sqlite)", () => {
   // =========================================================================
   // Retention pattern escaping (L22)
   // =========================================================================
+  describe("Maintenance orphan batching", () => {
+    it("deletes more than one batch of orphan traces and decrements the rollup", async () => {
+      const batchService = "orphan-batch-svc";
+      const total = 2050;
+      const startBase =
+        Date.now() * 1_000_000 - 3 * 3_600_000_000_000; // inside lookback, past grace
+      await runSql("BEGIN");
+      try {
+        for (let i = 0; i < total; i++) {
+          await insertTrace(
+            `ob-${i}`,
+            `ob-${i}-span`,
+            "ghost",
+            "ob-op",
+            startBase,
+            startBase + 1_000_000,
+            0,
+            batchService,
+          );
+        }
+        await runSql("COMMIT");
+      } catch (err) {
+        await runSql("ROLLBACK");
+        throw err;
+      }
+      await runSql(
+        'INSERT INTO signal_service_counts ("signalType", "serviceName", "serviceVersion", "count", "firstSeen", "lastSeen") VALUES (?,?,?,?,?,?)',
+        ["traces", batchService, "1.0", total, startBase, startBase],
+      );
+
+      await MaintenanceDeleteOrphanTraces(testSpan());
+
+      const remaining = await query(
+        "SELECT COUNT(*) AS c FROM traces WHERE serviceName = ?",
+        [batchService],
+      );
+      expect(Number(remaining[0].c)).toBe(0);
+      const rollup = (await SignalRollupsGetAllCounts()).find(
+        (row) =>
+          row.signalType === "traces" && row.serviceName === batchService,
+      );
+      expect(rollup).toBeUndefined();
+    });
+  });
+
   describe("MaintenanceFormatRetentionPattern", () => {
     it("keeps only * as a wildcard and escapes LIKE metacharacters", () => {
       expect(MaintenanceFormatRetentionPattern("maintcleanup")).toBe(
@@ -3257,7 +3319,7 @@ describe("SQL-level integration (sqlite)", () => {
         "SELECT COUNT(*) AS c, MAX(CAST(value AS INTEGER)) AS v FROM metadata WHERE type = 'db_version'",
         [],
       );
-      expect(Number(versionsBefore[0].v)).toBe(19);
+      expect(Number(versionsBefore[0].v)).toBe(20);
 
       // Migrations are logged through the shared module logger mock.
       const migrationLogger = OTelLogger().createModuleLogger("RestartProbe");
@@ -3292,7 +3354,7 @@ describe("SQL-level integration (sqlite)", () => {
       // Neither the version rows nor their maximum changed: no init file was
       // re-executed on an up-to-date database.
       expect(Number(versionsAfter[0].c)).toBe(Number(versionsBefore[0].c));
-      expect(Number(versionsAfter[0].v)).toBe(19);
+      expect(Number(versionsAfter[0].v)).toBe(20);
       const migrationInfoCalls = migrationInfo.mock.calls
         .map((call: unknown[]) => String(call[0]))
         .filter((message) => message.includes("Loading init file"));
@@ -3338,6 +3400,19 @@ describe("SQL-level integration (sqlite)", () => {
 
       const second = await SignalRollupsReconcile(testSpan());
       expect(second).toEqual({
+        serviceRowsDrift: 0,
+        metricNameRowsDrift: 0,
+        repaired: false,
+      });
+    });
+
+    it("reconciles counts only and ignores firstSeen/lastSeen drift", async () => {
+      await runSql(
+        'UPDATE signal_service_counts SET "firstSeen" = ?, "lastSeen" = ? WHERE "signalType" = ? AND "serviceName" = ? AND "serviceVersion" = ?',
+        [1, 1, "traces", "recon-svc", "1.0"],
+      );
+      const result = await SignalRollupsReconcile(testSpan());
+      expect(result).toEqual({
         serviceRowsDrift: 0,
         metricNameRowsDrift: 0,
         repaired: false,
@@ -3407,6 +3482,21 @@ describe("SQL-level integration (sqlite)", () => {
         "",
         statusAttribute({ stringValue: "abc" }),
       );
+      // Root without any http.status_code attribute: filtered out by the
+      // attribute prefilter before JSON parsing.
+      await insertTrace(
+        "rec-tr-4",
+        "rec-root-4",
+        null,
+        "GET /orders",
+        recStart + 30_000_000,
+        recStart + 350_000_000,
+        0,
+        recService,
+        "1.0",
+        "",
+        JSON.stringify([{ key: "other", value: { stringValue: "x" } }]),
+      );
     });
 
     it("builds the HTTP breakdown from int and string values, skipping invalid codes", async () => {
@@ -3432,7 +3522,7 @@ describe("SQL-level integration (sqlite)", () => {
       const top = stats.traces.topByCount.find(
         (entry) => entry.name === "GET /orders",
       );
-      expect(top?.count).toBe(3);
+      expect(top?.count).toBe(4);
       expect(top?.errorCount).toBe(0);
       // The service travels with each top entry so the web UI can link back
       // to the matching traces.

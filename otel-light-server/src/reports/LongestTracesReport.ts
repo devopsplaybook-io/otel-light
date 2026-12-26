@@ -1,3 +1,4 @@
+import { SpanStatusCode } from "@opentelemetry/api";
 import { Span } from "@opentelemetry/sdk-trace";
 import * as fse from "fs-extra";
 import * as path from "path";
@@ -10,8 +11,8 @@ import {
 } from "../ScheduledJobs";
 import { DbUtilsGetType } from "../utils-std-ts/DbUtils";
 import { DbUtilsNoTelemetryQuerySQL } from "../utils-std-ts/DbUtilsNoTelemetry";
-import { TraceGroupReport, TraceGroupSeries } from "./TraceGroupReportTypes";
-import { BuildGroupFilterCTE } from "./TraceGroupReportUtils";
+import { TraceGroupReport } from "./TraceGroupReportTypes";
+import { BuildTraceGroupReportSeries } from "./TraceGroupReportUtils";
 
 const logger = OTelLogger().createModuleLogger("LongestTracesReport");
 
@@ -92,66 +93,34 @@ export async function LongestTracesReportGenerate(): Promise<void> {
     const bucketNs = 86_400_000_000_000; // 1 day in nanoseconds
 
     const dbType = DbUtilsGetType();
-    const q = (ident: string) => (dbType === "postgres" ? `"${ident}"` : ident);
 
-    // Step 1: find top N groups by max duration over the full period
-    const topGroups = await DbUtilsNoTelemetryQuerySQL(
-      SQL_QUERIES.TOP_GROUPS_BY_DURATION(q, topN, periodDays, dbType),
+    // Single indexed pass over root spans, grouped by group and daily bucket.
+    const querySpan = OTelTracer().startSpan(
+      "LongestTracesReportQuery",
+      span,
     );
-
-    if (!topGroups || topGroups.length === 0) {
-      const emptyReport: TraceGroupReport = {
-        generatedAt: new Date().toISOString(),
-        periodDays,
-        topN,
-        bucketNs,
-        series: [],
-      };
-      await FileUtilsWriteJsonAtomic(reportFilePath, emptyReport);
-      logger.info("Longest traces report generated: 0 groups", span);
-      span.end();
-      return;
+    let rows;
+    try {
+      rows = await DbUtilsNoTelemetryQuerySQL(
+        SQL_QUERIES.GROUP_DAILY_DURATION(bucketNs, periodDays, dbType),
+        [],
+      );
+    } catch (err) {
+      querySpan.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+      throw err;
+    } finally {
+      querySpan.end();
     }
 
-    // Step 2: get daily time series for each top group using a CTE
-    const groupFilters = BuildGroupFilterCTE(topGroups);
-    const rawTimeSeries = await DbUtilsNoTelemetryQuerySQL(
-      SQL_QUERIES.GROUP_TIME_SERIES_DURATION(
-        q,
-        bucketNs,
-        periodDays,
-        groupFilters.cte,
-        dbType,
-      ),
-      groupFilters.params,
+    const assembleSpan = OTelTracer().startSpan(
+      "LongestTracesReportAssemble",
+      span,
     );
-
-    // Step 3: assemble the report
-    const seriesMap = new Map<string, TraceGroupSeries>();
-    for (const row of rawTimeSeries) {
-      const key = `${row.serviceName}::${row.name}`;
-      if (!seriesMap.has(key)) {
-        seriesMap.set(key, {
-          serviceName: row.serviceName,
-          name: row.name,
-          dataPoints: [],
-        });
-      }
-      seriesMap.get(key).dataPoints.push({
-        bucket: Number(row.bucket),
-        value: Number(row.value),
-      });
-    }
-
-    // Sort data points by bucket and keep only the top N groups
-    const reportSeries: TraceGroupSeries[] = [];
-    for (const group of topGroups) {
-      const key = `${group.serviceName}::${group.name}`;
-      const series = seriesMap.get(key);
-      if (series) {
-        series.dataPoints.sort((a, b) => a.bucket - b.bucket);
-        reportSeries.push(series);
-      }
+    let reportSeries;
+    try {
+      reportSeries = BuildTraceGroupReportSeries(rows || [], topN, "max");
+    } finally {
+      assembleSpan.end();
     }
 
     const report: TraceGroupReport = {
@@ -169,7 +138,7 @@ export async function LongestTracesReportGenerate(): Promise<void> {
       span,
     );
   } catch (err) {
-    span.setStatus({ code: 2, message: err.message });
+    span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
     logger.error("Error generating longest traces report", err, span);
   }
   span.end();
@@ -178,84 +147,35 @@ export async function LongestTracesReportGenerate(): Promise<void> {
 // ── SQL ────────────────────────────────────────────────────────────────────────
 
 const SQL_QUERIES = {
-  TOP_GROUPS_BY_DURATION: (
-    q: (ident: string) => string,
-    _topN: number,
-    _periodDays: number,
+  // One pass over the root spans (idx_traces_root_cover): daily max duration
+  // per (serviceName, name) in seconds. The top-N selection and daily series
+  // assembly happen in JS on the bounded group x day rows.
+  GROUP_DAILY_DURATION: (
+    bucketNs: number,
+    periodDays: number,
     dbType: string,
   ) => {
-    const fromExpr = `CAST( (CAST( (strftime('%s','now') * 1000) AS INTEGER) - ${_periodDays * 24 * 60 * 60 * 1000}) * 1000000 AS INTEGER)`;
-    const fromPostgres = `(EXTRACT(EPOCH FROM NOW()) * 1000 - ${_periodDays * 24 * 60 * 60 * 1000}) * 1000000`;
+    const fromExpr = `CAST( (CAST( (strftime('%s','now') * 1000) AS INTEGER) - ${periodDays * 24 * 60 * 60 * 1000}) * 1000000 AS INTEGER)`;
+    const fromPostgres = `(EXTRACT(EPOCH FROM NOW()) * 1000 - ${periodDays * 24 * 60 * 60 * 1000}) * 1000000`;
 
     if (dbType === "postgres") {
       return `
-      WITH grp AS (
-        SELECT ${q("serviceName")}, ${q("name")},
-               MAX(${q("endTime")} - ${q("startTime")}) AS metric
-        FROM traces
-        WHERE ${q("parentSpanId")} IS NULL
-          AND ${q("startTime")} >= ${fromPostgres}
-        GROUP BY ${q("serviceName")}, ${q("name")}
-      )
-      SELECT g.${q("serviceName")}, g.${q("name")}, g.metric
-      FROM grp g
-      ORDER BY g.metric DESC
-      LIMIT ${_topN}`;
-    }
-
-    return `
-    WITH grp AS (
-      SELECT serviceName, name,
-             MAX(endTime - startTime) AS metric
+      SELECT "serviceName", "name",
+             (FLOOR("startTime"::decimal / ${bucketNs}) * ${bucketNs})::bigint AS bucket,
+             (MAX("endTime" - "startTime")::double precision) / 1000000000.0 AS value
       FROM traces
-      WHERE parentSpanId IS NULL
-        AND startTime >= ${fromExpr}
-      GROUP BY serviceName, name
-    )
-    SELECT g.serviceName, g.name, g.metric
-    FROM grp g
-    ORDER BY g.metric DESC
-    LIMIT ${_topN}`;
-  },
-
-  GROUP_TIME_SERIES_DURATION: (
-    q: (ident: string) => string,
-    _bucketNs: number,
-    _periodDays: number,
-    groupFilterCTE: string,
-    dbType: string,
-  ) => {
-    const fromExpr = `CAST( (CAST( (strftime('%s','now') * 1000) AS INTEGER) - ${_periodDays * 24 * 60 * 60 * 1000}) * 1000000 AS INTEGER)`;
-    const fromPostgres = `(EXTRACT(EPOCH FROM NOW()) * 1000 - ${_periodDays * 24 * 60 * 60 * 1000}) * 1000000`;
-
-    if (dbType === "postgres") {
-      return `
-      WITH target_groups AS (${groupFilterCTE})
-      SELECT t.${q("serviceName")}, t.${q("name")},
-             (FLOOR(t.${q("startTime")}::decimal / ${_bucketNs}) * ${_bucketNs})::bigint AS bucket,
-             (MAX(t.${q("endTime")} - t.${q("startTime")})::double precision) / 1000000000.0 AS value
-      FROM traces t
-        JOIN target_groups g
-          ON g.svc = t.${q("serviceName")}
-          AND g.nm = t.${q("name")}
-      WHERE t.${q("parentSpanId")} IS NULL
-        AND t.${q("startTime")} >= ${fromPostgres}
-      GROUP BY t.${q("serviceName")}, t.${q("name")}, bucket
-      ORDER BY t.${q("serviceName")}, t.${q("name")}, bucket`;
+      WHERE "parentSpanId" IS NULL
+        AND "startTime" >= ${fromPostgres}
+      GROUP BY "serviceName", "name", bucket`;
     }
 
     return `
-    WITH target_groups AS (${groupFilterCTE})
-    SELECT t.serviceName, t.name,
-           (CAST(t.startTime / ${_bucketNs} AS INTEGER) * ${_bucketNs}) AS bucket,
-           MAX(t.endTime - t.startTime) * 1.0 / 1000000000 AS value
-    FROM traces t
-      JOIN target_groups g
-        ON g.svc = t.serviceName
-        AND g.nm = t.name
-    WHERE t.parentSpanId IS NULL
-      AND t.startTime >= ${fromExpr}
-    GROUP BY t.serviceName, t.name, bucket
-    ORDER BY t.serviceName, t.name, bucket`;
+    SELECT serviceName, name,
+           (CAST(startTime / ${bucketNs} AS INTEGER) * ${bucketNs}) AS bucket,
+           MAX(endTime - startTime) * 1.0 / 1000000000 AS value
+    FROM traces
+    WHERE parentSpanId IS NULL
+      AND startTime >= ${fromExpr}
+    GROUP BY serviceName, name, bucket`;
   },
 };
