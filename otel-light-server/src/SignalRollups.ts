@@ -301,10 +301,13 @@ export async function SignalRollupsReconcile(
       currentServiceRows,
       currentMetricNameRows,
     ] = await Promise.all([
-      DbUtilsNoTelemetryQuerySQL(SQL.SELECT_TRACES_COUNTS[dbType], []),
-      DbUtilsNoTelemetryQuerySQL(SQL.SELECT_METRICS_COUNTS[dbType], []),
-      DbUtilsNoTelemetryQuerySQL(SQL.SELECT_LOGS_COUNTS[dbType], []),
-      DbUtilsNoTelemetryQuerySQL(SQL.SELECT_METRIC_NAMES_COUNTS[dbType], []),
+      DbUtilsNoTelemetryQuerySQL(SQL.SELECT_TRACES_COUNTS_ONLY[dbType], []),
+      DbUtilsNoTelemetryQuerySQL(SQL.SELECT_METRICS_COUNTS_ONLY[dbType], []),
+      DbUtilsNoTelemetryQuerySQL(SQL.SELECT_LOGS_COUNTS_ONLY[dbType], []),
+      DbUtilsNoTelemetryQuerySQL(
+        SQL.SELECT_METRIC_NAMES_COUNTS_ONLY[dbType],
+        [],
+      ),
       DbUtilsNoTelemetryQuerySQL(SQL.GET_ALL_COUNTS, []),
       DbUtilsNoTelemetryQuerySQL(SQL.GET_ALL_METRIC_NAMES_COUNTS, []),
     ]);
@@ -656,6 +659,32 @@ const SQL = {
       'SELECT "serviceName", "name", "type", COUNT(*) AS cnt, MIN("time") AS "firstSeen", MAX("time") AS "lastSeen" FROM metrics GROUP BY "serviceName", "name", "type"',
     sqlite:
       "SELECT serviceName, name, type, COUNT(*) AS cnt, MIN(time) AS firstSeen, MAX(time) AS lastSeen FROM metrics GROUP BY serviceName, name, type",
+  },
+  // Reconcile only compares counts: these variants are index-only against the
+  // covering service indexes (no MIN/MAX boundary aggregation over rows).
+  SELECT_TRACES_COUNTS_ONLY: {
+    postgres:
+      'SELECT "serviceName", "serviceVersion", COUNT(*) AS cnt FROM traces GROUP BY "serviceName", "serviceVersion"',
+    sqlite:
+      "SELECT serviceName, serviceVersion, COUNT(*) AS cnt FROM traces GROUP BY serviceName, serviceVersion",
+  },
+  SELECT_METRICS_COUNTS_ONLY: {
+    postgres:
+      'SELECT "serviceName", "serviceVersion", COUNT(*) AS cnt FROM metrics GROUP BY "serviceName", "serviceVersion"',
+    sqlite:
+      "SELECT serviceName, serviceVersion, COUNT(*) AS cnt FROM metrics GROUP BY serviceName, serviceVersion",
+  },
+  SELECT_LOGS_COUNTS_ONLY: {
+    postgres:
+      'SELECT "serviceName", "serviceVersion", COUNT(*) AS cnt FROM logs GROUP BY "serviceName", "serviceVersion"',
+    sqlite:
+      "SELECT serviceName, serviceVersion, COUNT(*) AS cnt FROM logs GROUP BY serviceName, serviceVersion",
+  },
+  SELECT_METRIC_NAMES_COUNTS_ONLY: {
+    postgres:
+      'SELECT "serviceName", "name", "type", COUNT(*) AS cnt FROM metrics GROUP BY "serviceName", "name", "type"',
+    sqlite:
+      "SELECT serviceName, name, type, COUNT(*) AS cnt FROM metrics GROUP BY serviceName, name, type",
   },
   INSERT_SERVICE_COUNTS_COLS:
     'INTO signal_service_counts ("signalType", "serviceName", "serviceVersion", "count", "firstSeen", "lastSeen")',

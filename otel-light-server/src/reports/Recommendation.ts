@@ -1065,6 +1065,7 @@ const SQL_QUERIES = {
         CROSS JOIN LATERAL jsonb_array_elements(t."attributes"::jsonb) AS a(value)
       WHERE t."startTime" >= $1 AND t."startTime" < $2
         AND t."parentSpanId" IS NULL
+        AND t."attributes" LIKE '%http.status_code%'
         AND a.value->>'key' = 'http.status_code'
       GROUP BY t."serviceName", code`,
     sqlite: `
@@ -1076,6 +1077,7 @@ const SQL_QUERIES = {
         JOIN json_each(t.attributes) AS a
       WHERE t.startTime >= ? AND t.startTime < ?
         AND t.parentSpanId IS NULL
+        AND t.attributes LIKE '%http.status_code%'
         AND json_extract(a.value, '$.key') = 'http.status_code'
       GROUP BY t.serviceName, code`,
   },

@@ -31,6 +31,12 @@ const METRICS_COMPRESS_HOUR_MAX_CHUNKS = 4; // ≤ 120 days of history per run
 const METRICS_COMPRESS_MINUTE_STATE_KEY = "metrics-compress-minute-hwm";
 const METRICS_COMPRESS_HOUR_STATE_KEY = "metrics-compress-hour-hwm";
 
+// Orphan cleanup deletes at most this many traceIds per statement, over at
+// most this many batches per run, so a large orphan backlog cannot produce a
+// single long-running DELETE; remaining orphans are picked up on the next run.
+const ORPHAN_DELETE_BATCH_SIZE = 2000;
+const ORPHAN_DELETE_MAX_BATCHES = 10;
+
 // Rollup reconciliation: compare the incremental rollups with the raw tables
 // and repair them when they drifted. Runs at most once a day (log-only; no
 // OpenTelemetry metric) so a rare inconsistency cannot persist forever.
@@ -172,54 +178,83 @@ export function MaintenanceRollupReconcileDue(
 export async function MaintenanceApplyRetentionRules(
   span: Span,
 ): Promise<void> {
-  const dbType = DbUtilsGetType();
-  const rawSettings = await DbUtilsQuerySQL(
+  const rulesSpan = OTelTracer().startSpan(
+    "MaintenanceApplyRetentionRules",
     span,
-    SQL_QUERIES.GET_SETTINGS[dbType],
-    ["signal-cleanup-rules"],
   );
-  const settings =
-    rawSettings && rawSettings.length > 0 ? new Settings(rawSettings[0]) : null;
-  if (!settings) {
-    logger.info("No signal cleanup rules configured; nothing to delete", span);
-  }
-  const deleteRules = settings?.content?.deleteRules || [];
-
-  const runAt = new Date().toISOString();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const outcomes: any[] = [];
-  for (const deleteRule of deleteRules) {
-    const key = MaintenanceCleanupRuleKey(deleteRule);
-    const identity = {
-      key,
-      signalType: String(deleteRule?.signalType ?? ""),
-      pattern: String(deleteRule?.pattern ?? ""),
-      serviceName: String(deleteRule?.serviceName ?? ""),
-    };
-    try {
-      const result = await ApplyCleanupRule(span, dbType, deleteRule);
-      outcomes.push({ ...identity, ...result });
-    } catch (err) {
-      // One failing rule must not stop the remaining ones.
-      logger.error(
-        `Error applying cleanup rule (signal=${deleteRule.signalType} ; pattern=${deleteRule.pattern} ; serviceName=${deleteRule.serviceName ?? "*"})`,
-        err,
-        span,
+  try {
+    const dbType = DbUtilsGetType();
+    const rawSettings = await DbUtilsQuerySQL(
+      rulesSpan,
+      SQL_QUERIES.GET_SETTINGS[dbType],
+      ["signal-cleanup-rules"],
+    );
+    const settings =
+      rawSettings && rawSettings.length > 0
+        ? new Settings(rawSettings[0])
+        : null;
+    if (!settings) {
+      logger.info(
+        "No signal cleanup rules configured; nothing to delete",
+        rulesSpan,
       );
-      outcomes.push({
-        ...identity,
-        status: "error",
-        deletedRows: 0,
-        message: err?.message || "unexpected error",
-      });
     }
-  }
+    const deleteRules = settings?.content?.deleteRules || [];
 
-  await DbUtilsExecSQL(
-    span,
-    SQL_QUERIES.UPSERT_SETTINGS[dbType],
-    [CLEANUP_RUN_STATUS_CATEGORY, JSON.stringify({ runAt, rules: outcomes })],
-  );
+    const runAt = new Date().toISOString();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const outcomes: any[] = [];
+    for (const deleteRule of deleteRules) {
+      const key = MaintenanceCleanupRuleKey(deleteRule);
+      const identity = {
+        key,
+        signalType: String(deleteRule?.signalType ?? ""),
+        pattern: String(deleteRule?.pattern ?? ""),
+        serviceName: String(deleteRule?.serviceName ?? ""),
+      };
+      const ruleSpan = OTelTracer().startSpan(
+        "MaintenanceApplyCleanupRule",
+        rulesSpan,
+      );
+      try {
+        const result = await ApplyCleanupRule(ruleSpan, dbType, deleteRule);
+        outcomes.push({ ...identity, ...result });
+      } catch (err) {
+        // One failing rule must not stop the remaining ones.
+        ruleSpan.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: err?.message,
+        });
+        logger.error(
+          `Error applying cleanup rule (signal=${deleteRule.signalType} ; pattern=${deleteRule.pattern} ; serviceName=${deleteRule.serviceName ?? "*"})`,
+          err,
+          ruleSpan,
+        );
+        outcomes.push({
+          ...identity,
+          status: "error",
+          deletedRows: 0,
+          message: err?.message || "unexpected error",
+        });
+      } finally {
+        ruleSpan.end();
+      }
+    }
+
+    await DbUtilsExecSQL(
+      rulesSpan,
+      SQL_QUERIES.UPSERT_SETTINGS[dbType],
+      [CLEANUP_RUN_STATUS_CATEGORY, JSON.stringify({ runAt, rules: outcomes })],
+    );
+  } catch (err) {
+    rulesSpan.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: err?.message,
+    });
+    throw err;
+  } finally {
+    rulesSpan.end();
+  }
 }
 
 export interface CleanupRule {
@@ -409,34 +444,80 @@ function skipCleanupRule(
 // on parentSpanId IS NULL), so a trace whose root started before the window, or
 // whose root arrives after its children, is never deleted. Traces whose spans
 // all fall outside the window are not considered (retention ages them out).
-async function MaintenanceDeleteOrphanTraces(span: Span): Promise<void> {
-  const dbType = DbUtilsGetType();
-  const graceEnd = (Date.now() - 60 * 60 * 1000) * 1_000_000;
-  const lookbackHours = Math.max(
-    Number(config.MAINTENANCE_ORPHAN_LOOKBACK_HOURS) || 24,
-    1,
-  );
-  const lookbackStart = (Date.now() - lookbackHours * 3_600_000) * 1_000_000;
-  const params = [lookbackStart, graceEnd];
-  const result = await MaintenanceAtomicDelete(
+// Candidates are deleted in bounded batches so every statement stays short.
+export async function MaintenanceDeleteOrphanTraces(span: Span): Promise<void> {
+  const cleanupSpan = OTelTracer().startSpan(
+    "MaintenanceDeleteOrphanTraces",
     span,
-    dbType,
-    {
-      postgresDeleteReturning: SQL_QUERIES.DELETE_ORPHAN_TRACES_RETURN_DELTAS,
-      sqliteSelectDeltas: SQL_QUERIES.GET_ORPHAN_TRACES_DELTAS,
-      sqliteDelete: SQL_QUERIES.DELETE_ORPHAN_TRACES,
-    },
-    params,
   );
-  if (result.deletedRows === 0) {
-    logger.info("Traces: No orphan traces to delete", span);
-    return;
+  try {
+    const dbType = DbUtilsGetType();
+    const graceEnd = (Date.now() - 60 * 60 * 1000) * 1_000_000;
+    const lookbackHours = Math.max(
+      Number(config.MAINTENANCE_ORPHAN_LOOKBACK_HOURS) || 24,
+      1,
+    );
+    const lookbackStart = (Date.now() - lookbackHours * 3_600_000) * 1_000_000;
+
+    let deletedRows = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const allDeltaRows: any[] = [];
+    for (let batch = 0; batch < ORPHAN_DELETE_MAX_BATCHES; batch++) {
+      const candidates = await DbUtilsQuerySQL(
+        cleanupSpan,
+        SQL_QUERIES.GET_ORPHAN_TRACE_IDS[dbType],
+        [lookbackStart, graceEnd, ORPHAN_DELETE_BATCH_SIZE],
+      );
+      const traceIds: string[] = (candidates || [])
+        .map((row: { traceId: string }) => row.traceId)
+        .filter((traceId: string) => traceId !== null && traceId !== undefined);
+      if (traceIds.length === 0) {
+        break;
+      }
+      const result = await MaintenanceAtomicDelete(
+        cleanupSpan,
+        dbType,
+        {
+          postgresDeleteReturning:
+            SQL_QUERIES.DELETE_TRACES_BY_TRACE_IDS_RETURN_DELTAS(
+              traceIds.length,
+            ),
+          sqliteSelectDeltas: SQL_QUERIES.GET_TRACES_BY_TRACE_IDS_DELTAS(
+            traceIds.length,
+          ),
+          sqliteDelete: SQL_QUERIES.DELETE_TRACES_BY_TRACE_IDS(
+            traceIds.length,
+          ),
+        },
+        traceIds,
+      );
+      deletedRows += result.deletedRows;
+      allDeltaRows.push(...result.rows);
+      if (traceIds.length < ORPHAN_DELETE_BATCH_SIZE) {
+        break;
+      }
+    }
+    if (deletedRows === 0) {
+      logger.info("Traces: No orphan traces to delete", cleanupSpan);
+      return;
+    }
+    await SignalRollupsRecordSignalDeletion(
+      "traces",
+      toServiceCountDeltas(allDeltaRows),
+    );
+    logger.info(
+      `Traces: Deleted ${deletedRows} orphan traces`,
+      cleanupSpan,
+    );
+  } catch (err) {
+    cleanupSpan.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: err?.message,
+    });
+    throw err;
+  } finally {
+    cleanupSpan.end();
   }
-  await SignalRollupsRecordSignalDeletion(
-    "traces",
-    toServiceCountDeltas(result.rows),
-  );
-  logger.info(`Traces: Deleted ${result.deletedRows} orphan traces`, span);
 }
 
 // Chunked duplicate-metric compression: walks forward from a persisted
@@ -668,18 +749,33 @@ const SQL_QUERIES = {
     "SELECT serviceName, serviceVersion, COUNT(*) AS cnt FROM logs WHERE time < ? AND keywords LIKE ? ESCAPE '\\'" +
     (serviceName ? " AND serviceName = ?" : "") +
     " GROUP BY serviceName, serviceVersion",
-  DELETE_ORPHAN_TRACES:
-    "DELETE FROM traces WHERE traceId IN (" +
-    "SELECT t.traceId FROM (" +
-    "SELECT traceId, MAX(startTime) AS maxStart FROM traces WHERE startTime >= ?" +
-    " GROUP BY traceId) t WHERE t.maxStart < ?" +
-    " AND NOT EXISTS (SELECT 1 FROM traces r WHERE r.traceId = t.traceId AND r.parentSpanId IS NULL))",
-  GET_ORPHAN_TRACES_DELTAS:
-    "SELECT serviceName, serviceVersion, COUNT(*) AS cnt FROM traces WHERE traceId IN (" +
-    "SELECT t.traceId FROM (" +
-    "SELECT traceId, MAX(startTime) AS maxStart FROM traces WHERE startTime >= ?" +
-    " GROUP BY traceId) t WHERE t.maxStart < ?" +
-    " AND NOT EXISTS (SELECT 1 FROM traces r WHERE r.traceId = t.traceId AND r.parentSpanId IS NULL))" +
+  // Orphan candidates: traces with spans inside the lookback window whose
+  // latest span is older than the grace cutoff and that have no root span
+  // anywhere. Served from idx_traces_time_trace_status (window scan) and
+  // idx_traces_root_by_traceid (index-only root existence check).
+  GET_ORPHAN_TRACE_IDS: {
+    postgres:
+      'SELECT t."traceId" FROM (' +
+      'SELECT "traceId", MAX("startTime") AS "maxStart" FROM traces' +
+      ' WHERE "startTime" >= $1 GROUP BY "traceId"' +
+      ') t WHERE t."maxStart" < $2 AND NOT EXISTS (' +
+      'SELECT 1 FROM traces r WHERE r."traceId" = t."traceId" AND r."parentSpanId" IS NULL)' +
+      ' LIMIT $3',
+    sqlite:
+      "SELECT t.traceId FROM (" +
+      "SELECT traceId, MAX(startTime) AS maxStart FROM traces WHERE startTime >= ?" +
+      " GROUP BY traceId) t WHERE t.maxStart < ?" +
+      " AND NOT EXISTS (SELECT 1 FROM traces r WHERE r.traceId = t.traceId AND r.parentSpanId IS NULL)" +
+      " LIMIT ?",
+  },
+  // The root EXISTS guard is re-checked at delete time so a root arriving
+  // between candidate selection and the batch delete is never deleted.
+  DELETE_TRACES_BY_TRACE_IDS: (count: number) =>
+    `DELETE FROM traces WHERE traceId IN (${Array.from({ length: count }, () => "?").join(",")})` +
+    " AND NOT EXISTS (SELECT 1 FROM traces r WHERE r.traceId = traces.traceId AND r.parentSpanId IS NULL)",
+  GET_TRACES_BY_TRACE_IDS_DELTAS: (count: number) =>
+    `SELECT serviceName, serviceVersion, COUNT(*) AS cnt FROM traces WHERE traceId IN (${Array.from({ length: count }, () => "?").join(",")})` +
+    " AND NOT EXISTS (SELECT 1 FROM traces r WHERE r.traceId = traces.traceId AND r.parentSpanId IS NULL)" +
     " GROUP BY serviceName, serviceVersion",
   // PostgreSQL: one data-modifying CTE returns exactly the deleted rows, so
   // the deltas cannot drift from concurrent ingestion.
@@ -704,17 +800,13 @@ const SQL_QUERIES = {
     ` RETURNING "serviceName", "serviceVersion")` +
     ` SELECT "serviceName", "serviceVersion", COUNT(*) AS cnt FROM deleted` +
     ` GROUP BY "serviceName", "serviceVersion"`,
-  DELETE_ORPHAN_TRACES_RETURN_DELTAS:
-    'WITH deleted AS (' +
-    'DELETE FROM traces WHERE "traceId" IN (' +
-    'SELECT t."traceId" FROM (' +
-    'SELECT "traceId", MAX("startTime") AS "maxStart" FROM traces' +
-    ' WHERE "startTime" >= $1 GROUP BY "traceId"' +
-    ') t WHERE t."maxStart" < $2 AND NOT EXISTS (' +
-    'SELECT 1 FROM traces r WHERE r."traceId" = t."traceId" AND r."parentSpanId" IS NULL))' +
-    ' RETURNING "serviceName", "serviceVersion")' +
-    ' SELECT "serviceName", "serviceVersion", COUNT(*) AS cnt FROM deleted' +
-    ' GROUP BY "serviceName", "serviceVersion"',
+  DELETE_TRACES_BY_TRACE_IDS_RETURN_DELTAS: (count: number) =>
+    `WITH deleted AS (` +
+    `DELETE FROM traces WHERE "traceId" IN (${Array.from({ length: count }, (_, i) => `$${i + 1}`).join(",")})` +
+    ` AND NOT EXISTS (SELECT 1 FROM traces r WHERE r."traceId" = traces."traceId" AND r."parentSpanId" IS NULL)` +
+    ` RETURNING "serviceName", "serviceVersion")` +
+    ` SELECT "serviceName", "serviceVersion", COUNT(*) AS cnt FROM deleted` +
+    ` GROUP BY "serviceName", "serviceVersion"`,
   DELETE_DUPLICATE_METRICS_RETURN_DELTAS: `WITH deleted AS (
     DELETE FROM metrics a
       USING metrics b
