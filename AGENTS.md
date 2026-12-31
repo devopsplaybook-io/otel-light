@@ -12,7 +12,7 @@ The repository is a monorepo with three components:
 | ------------------- | ------------------------------------ | ---- | ------------------------------------------------------------------ |
 | `otel-light-server` | Node.js + Fastify + TypeScript       | 8080 | API server: OTLP ingestion, analytics, auth, maintenance           |
 | `otel-light-web`    | Nuxt 4.7.1 (Vue 3)                   | 3000 | Static frontend (pre-rendered, served by the server)               |
-| `otel-light-proxy`  | Traefik v2.11.66 (pre-compiled binary) | 9012 | Dev reverse proxy: routes `/api/` and `/v1/` to server, `/` to web |
+| `otel-light-proxy`  | Traefik v2.11.67 (pre-compiled binary) | 9012 | Dev reverse proxy: routes `/api/` and `/v1/` to server, `/` to web |
 
 In production, all three run inside a single Docker container. The server serves the pre-built web assets via `@fastify/static`, eliminating the need for the proxy. The proxy is only used in local development with PM2.
 

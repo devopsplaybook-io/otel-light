@@ -6,10 +6,10 @@ cd "${SERVICE_DIR}"
 
 # Dev-only reverse proxy. The pinned binary is verified against the release
 # checksums before use; update the version and SHA256 together.
-TRAEFIK_VERSION="v2.11.66"
+TRAEFIK_VERSION="v2.11.67"
 TRAEFIK_ARCHIVE="traefik_${TRAEFIK_VERSION}_linux_amd64.tar.gz"
 TRAEFIK_URL="https://github.com/traefik/traefik/releases/download/${TRAEFIK_VERSION}/${TRAEFIK_ARCHIVE}"
-TRAEFIK_SHA256="f0a65808b271dcd838c44d0a1c7072e12b26f291916d7d5066a53203022fca6b"
+TRAEFIK_SHA256="246f9ee8c1e7254ceab0f6f3032567d0895c89b5e268819df46482b3b5e90c65"
 
 if [ -x bin/traefik ]; then
     INSTALLED_VERSION="$(./bin/traefik version 2>/dev/null | sed -n 's/^Version: *//p' | head -n1 || true)"
