@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   RecommendationAwaitRegeneration,
   RECOMMENDATION_REGENERATION_POLL_INTERVAL_MS,
@@ -81,4 +81,78 @@ describe("RecommendationAwaitRegeneration", () => {
     expect(RECOMMENDATION_REGENERATION_POLL_INTERVAL_MS).toBe(5_000);
     expect(RECOMMENDATION_REGENERATION_TIMEOUT_MS).toBe(300_000);
   });
-});
+
+
+  it("returns false immediately when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const read = vi.fn(async () => "t1");
+    const sleep = vi.fn(instantSleep);
+
+    const found = await RecommendationAwaitRegeneration(read, "t0", {
+      intervalMs: 10,
+      timeoutMs: 100,
+      sleep,
+      signal: controller.signal,
+    });
+
+    expect(found).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("stops waiting and polling when aborted during the default sleep", async () => {
+    const controller = new AbortController();
+    const read = vi.fn(async () => "t1");
+
+    const promise = RecommendationAwaitRegeneration(read, "t0", {
+      intervalMs: 10_000,
+      timeoutMs: 60_000,
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    await expect(promise).resolves.toBe(false);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("discards a result that arrives after abort", async () => {
+    const controller = new AbortController();
+    const found = await RecommendationAwaitRegeneration(
+      async () => {
+        controller.abort();
+        return "t1";
+      },
+      "t0",
+      {
+        intervalMs: 10,
+        timeoutMs: 100,
+        sleep: instantSleep,
+        signal: controller.signal,
+      },
+    );
+
+    expect(found).toBe(false);
+  });
+
+  it("passes the abort signal to a custom sleep implementation", async () => {
+    const controller = new AbortController();
+    const signals: Array<AbortSignal | undefined> = [];
+    await RecommendationAwaitRegeneration(
+      async () => {
+        controller.abort();
+        return "t1";
+      },
+      "t0",
+      {
+        intervalMs: 10,
+        timeoutMs: 100,
+        sleep: async (_ms, signal) => {
+          signals.push(signal);
+        },
+        signal: controller.signal,
+      },
+    );
+
+    expect(signals).toEqual([controller.signal]);
+  });});

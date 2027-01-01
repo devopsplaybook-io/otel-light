@@ -161,9 +161,9 @@ export default {
   async created() {
     if (!(await AuthenticationStore().ensureAuthenticated())) {
       useRouter().push({ path: "/settings/profile" });
+      return;
     }
     this.refreshIntervalValue = RefreshIntervalService.getMetrics();
-    this.fetchMetricsNames();
   },
   mounted() {
     const interval = parseInt(this.refreshIntervalValue, 10);
@@ -276,6 +276,7 @@ export default {
       this.fetchMetricsNames();
     },
     async fetchMetricsNames() {
+      if (!AuthService.isAuthenticated()) return;
       const fetchTime = new Date();
       this.fetchTime = fetchTime;
       this.loading = true;

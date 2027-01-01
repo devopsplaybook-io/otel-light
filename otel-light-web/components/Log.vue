@@ -41,7 +41,7 @@
           </div>
         </section>
         <footer>
-          <button v-if="traceId" @click.stop="openTracePage">Open trace</button>
+          <button v-if="traceId" @click.stop="openTracePage()">Open trace</button>
           <button @click.stop="closeLogDialog">Close</button>
         </footer>
       </article>
@@ -77,6 +77,7 @@ export default {
       logSpanId: null,
       traceLogs: [],
       traceId: null,
+      dialogRequestId: 0,
     };
   },
   methods: {
@@ -93,39 +94,48 @@ export default {
         return;
       }
       const traceId = this.traceId;
-      await analyticsGet(
-          TraceApiSummaryUrl(SERVER_URL, traceId),
-          await AuthService.getAuthHeader(),
-        )
-        .then(async (response) => {
-          const traces = await UtilsDecompressJson(response.data.traces);
-          this.trace = traces && traces.length === 1 ? traces[0] : null;
-          return analyticsGet(
-            TraceApiSpansUrl(SERVER_URL, traceId),
-            await AuthService.getAuthHeader(),
-          );
-        })
-        .then(async (response) => {
-          this.traceSpans = response.data.spans;
-          return analyticsGet(
-            TraceApiLogsUrl(SERVER_URL, traceId),
-            await AuthService.getAuthHeader(),
-          );
-        })
-        .then((response) => {
-          this.traceLogs = response.data.logs || [];
-        })
-        .catch(handleError);
+      const requestId = (this.dialogRequestId || 0) + 1;
+      this.dialogRequestId = requestId;
+      try {
+        const authHeader = await AuthService.getAuthHeader();
+        if (requestId !== this.dialogRequestId) {
+          return;
+        }
+        const [summaryResponse, spansResponse, logsResponse] = await Promise.all(
+          [
+            analyticsGet(TraceApiSummaryUrl(SERVER_URL, traceId), authHeader),
+            analyticsGet(TraceApiSpansUrl(SERVER_URL, traceId), authHeader),
+            analyticsGet(TraceApiLogsUrl(SERVER_URL, traceId), authHeader),
+          ],
+        );
+        if (requestId !== this.dialogRequestId) {
+          return;
+        }
+        const traces = await UtilsDecompressJson(summaryResponse.data.traces);
+        if (requestId !== this.dialogRequestId) {
+          return;
+        }
+        this.trace = traces && traces.length === 1 ? traces[0] : null;
+        this.traceSpans = spansResponse.data.spans;
+        this.traceLogs = logsResponse.data.logs || [];
+      } catch (error) {
+        if (requestId !== this.dialogRequestId) {
+          return;
+        }
+        handleError(error);
+      }
     },
     closeLogDialog() {
       this.isShowDialog = false;
       this.$refs.logDialog.close();
     },
     openTracePage(traceId = this.traceId) {
-      if (!traceId) {
+      const target =
+        typeof traceId === "string" && traceId ? traceId : this.traceId;
+      if (typeof target !== "string" || !target) {
         return;
       }
-      this.$router.push(TracePagePath(traceId));
+      this.$router.push(TracePagePath(target));
     },
   },
 };

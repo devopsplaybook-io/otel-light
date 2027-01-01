@@ -48,6 +48,7 @@ export const ServicesStore = defineStore("ServicesStore", {
       serviceVersions: cache.serviceVersions,
       lastFetchedAt: cache.lastFetchedAt,
       _intervalId: null as ReturnType<typeof setInterval> | null,
+      _visibilityHandler: null as (() => void) | null,
     };
   },
 
@@ -66,6 +67,9 @@ export const ServicesStore = defineStore("ServicesStore", {
 
   actions: {
     async fetchServices(): Promise<void> {
+      if (!AuthService.isAuthenticated()) {
+        return;
+      }
       try {
         const authHeader = await AuthService.getAuthHeader();
         const response = await analyticsFetch(`${SERVER_URL}/analytics/services`, {
@@ -77,22 +81,50 @@ export const ServicesStore = defineStore("ServicesStore", {
           this.serviceVersions = data.serviceVersions || [];
           this.lastFetchedAt = Date.now();
           saveCache(this.services, this.serviceVersions, this.lastFetchedAt);
+        } else {
+          console.error(
+            `Services request failed with HTTP ${response.status}`,
+          );
         }
-      } catch {
-        // silently ignore
+      } catch (error) {
+        console.error("Services request failed", error);
+      }
+    },
+
+    fetchServicesIfStale(): void {
+      const age = Date.now() - this.lastFetchedAt;
+      if (age > CACHE_MAX_AGE_MS || this.services.length === 0) {
+        this.fetchServices();
       }
     },
 
     startAutoRefresh(): void {
       if (this._intervalId) return;
+      if (!AuthService.isAuthenticated()) return;
       // Only fetch from network if cache is stale or empty
-      const age = Date.now() - this.lastFetchedAt;
-      if (age > CACHE_MAX_AGE_MS || this.services.length === 0) {
-        this.fetchServices();
-      }
+      this.fetchServicesIfStale();
       this._intervalId = setInterval(() => {
+        // Pause polling while the tab is hidden; the visibility listener
+        // catches up as soon as the tab is shown again.
+        if (typeof document !== "undefined" && document.hidden) {
+          return;
+        }
         this.fetchServices();
       }, REFRESH_INTERVAL_MS);
+      if (
+        typeof document !== "undefined" &&
+        typeof document.addEventListener === "function" &&
+        !this._visibilityHandler
+      ) {
+        this._visibilityHandler = () => {
+          if (document.hidden) return;
+          this.fetchServicesIfStale();
+        };
+        document.addEventListener(
+          "visibilitychange",
+          this._visibilityHandler,
+        );
+      }
     },
 
     stopAutoRefresh(): void {
@@ -100,6 +132,17 @@ export const ServicesStore = defineStore("ServicesStore", {
         clearInterval(this._intervalId);
         this._intervalId = null;
       }
+      if (
+        this._visibilityHandler &&
+        typeof document !== "undefined" &&
+        typeof document.removeEventListener === "function"
+      ) {
+        document.removeEventListener(
+          "visibilitychange",
+          this._visibilityHandler,
+        );
+      }
+      this._visibilityHandler = null;
     },
 
     clear(): void {

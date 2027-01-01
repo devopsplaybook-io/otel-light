@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthService } from "../services/AuthService";
 
 const AUTH_TOKEN_KEY = "auth_token";
@@ -74,5 +74,47 @@ describe("AuthService token validation", () => {
     expect(AuthService.isAuthenticated()).toBe(false);
     expect(AuthService.isAdmin()).toBe(false);
     expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+  });
+
+  it("stops returning a cached token once it expires", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+    try {
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      AuthService.saveToken(
+        makeToken(validPayload({ exp: nowSeconds + 10 })),
+      );
+      expect(AuthService.isAuthenticated()).toBe(true);
+
+      vi.setSystemTime(new Date("2030-01-01T00:00:20.000Z"));
+
+      expect(AuthService.getToken()).toBeNull();
+      expect(AuthService.getTokenInfo()).toBeNull();
+      expect(AuthService.isAuthenticated()).toBe(false);
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles the cache with a logout in another tab", () => {
+    AuthService.saveToken(makeToken(validPayload()));
+    expect(AuthService.getToken()).not.toBeNull();
+
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+
+    expect(AuthService.getToken()).toBeNull();
+    expect(AuthService.getTokenInfo()).toBeNull();
+    expect(AuthService.isAuthenticated()).toBe(false);
+  });
+
+  it("picks up a token renewed in another tab", () => {
+    AuthService.saveToken(makeToken(validPayload({ userId: "u-1" })));
+    const renewed = makeToken(validPayload({ userId: "u-2" }));
+
+    localStorage.setItem(AUTH_TOKEN_KEY, renewed);
+
+    expect(AuthService.getToken()).toBe(renewed);
+    expect(AuthService.getTokenInfo()?.userId).toBe("u-2");
   });
 });

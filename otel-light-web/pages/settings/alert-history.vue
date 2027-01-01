@@ -97,6 +97,7 @@ export default {
       events: [],
       hasMore: false,
       loading: false,
+      loadRequestId: 0,
       filters: {
         ruleId: "",
         serviceName: "",
@@ -164,9 +165,10 @@ export default {
       return params.toString();
     },
     async loadEvents(reset) {
-      if (this.loading) {
-        return;
-      }
+      // Every request gets an id: filter changes while a request is loading
+      // always start the newest request, and stale responses are discarded.
+      const requestId = (this.loadRequestId || 0) + 1;
+      this.loadRequestId = requestId;
       this.loading = true;
       const offset = reset ? 0 : this.events.length;
       try {
@@ -174,18 +176,22 @@ export default {
           `${SERVER_URL}/alerts/history?${this.buildQuery(offset)}`,
           await AuthService.getAuthHeader(),
         );
+        if (requestId !== this.loadRequestId) return;
         const page = response.data || {};
         const events = page.events || [];
         this.events = reset ? events : [...this.events, ...events];
         this.hasMore = Boolean(page.hasMore);
       } catch (err) {
+        if (requestId !== this.loadRequestId) return;
         if (reset) {
           this.events = [];
           this.hasMore = false;
         }
         handleError(err);
       } finally {
-        this.loading = false;
+        if (requestId === this.loadRequestId) {
+          this.loading = false;
+        }
       }
     },
   },

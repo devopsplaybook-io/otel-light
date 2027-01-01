@@ -145,4 +145,27 @@ describe("TraceSpan defensive attribute and log formatting", () => {
     expect(text).not.toContain("foreign");
     app.unmount();
   });
-});
+
+
+  it("renders zero-width spans at 0% instead of NaN", () => {
+    const { app, container, vm } = mountTraceSpan({
+      traceSpans: [
+        {
+          spanId: "span-zero",
+          parentSpanId: null,
+          name: "GET /",
+          serviceName: "svc",
+          serviceVersion: "1.0.0",
+          startTime: 1_000,
+          endTime: 1_000,
+          attributes: [],
+          rawSpan: {},
+        },
+      ],
+    });
+    const span = vm.sortedTraceSpans[0];
+    expect(span.startPercent).toBe("0");
+    expect(span.endPercent).toBe("0");
+    expect(container.innerHTML).not.toContain("NaN");
+    app.unmount();
+  });});

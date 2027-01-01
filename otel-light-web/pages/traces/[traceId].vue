@@ -103,6 +103,7 @@ export default {
   },
   methods: {
     async fetchTrace() {
+      if (!AuthService.isAuthenticated()) return;
       this.isLoading = true;
       this.loadError = null;
       this.trace = null;
