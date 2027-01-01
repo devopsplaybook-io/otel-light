@@ -18,6 +18,7 @@ jest.mock("../OTelContext", () => {
     initOTel: jest.fn(),
   };
   return {
+    __moduleLogger: moduleLogger,
     OTelTracer: () => tracer,
     OTelLogger: () => logger,
     OTelMeter: () => undefined,
@@ -60,6 +61,16 @@ import { AlertHistoryInsert, AlertHistoryPrune } from "./AlertHistory";
 import { DbUtilsExecSQL, DbUtilsQuerySQL } from "../utils-std-ts/DbUtils";
 import { ErrorAlertsEvaluate, ErrorAlertsGetStatus } from "./ErrorAlerts";
 
+const moduleLogger = (
+  jest.requireMock("../OTelContext") as {
+    __moduleLogger: {
+      info: jest.Mock;
+      warn: jest.Mock;
+      error: jest.Mock;
+    };
+  }
+).__moduleLogger;
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Loose = any;
 
@@ -101,6 +112,20 @@ const healthyResult = (rule: Loose) => ({
   signalPath: "/logs",
   signalQuery: "from=3600&serviceName=svc-a",
   message: `Healthy for ${rule.id}`,
+});
+
+const activeState = (at: string) => ({
+  at,
+  ruleType: "log-count",
+  value: 7,
+  threshold: 5,
+  breached: true,
+  notified: true,
+  notifiedAt: at,
+  breachStartedAt: at,
+  lastNotifiedAt: at,
+  lastError: null,
+  suppressed: false,
 });
 
 beforeEach(() => {
@@ -266,19 +291,7 @@ describe("ErrorAlerts lifecycle", () => {
   it("sends a recovery notification when a notified episode clears", async () => {
     rules = [logRule()];
     const previous = new Date(Date.now() - 60_000).toISOString();
-    states.set("r1", {
-      at: previous,
-      ruleType: "log-count",
-      value: 7,
-      threshold: 5,
-      breached: true,
-      notified: true,
-      notifiedAt: previous,
-      breachStartedAt: previous,
-      lastNotifiedAt: previous,
-      lastError: null,
-      suppressed: false,
-    });
+    states.set("r1", activeState(previous));
     evaluateMock.mockImplementation(async (_span: unknown, rule: Loose) =>
       healthyResult(rule),
     );
@@ -287,11 +300,67 @@ describe("ErrorAlerts lifecycle", () => {
 
     expect(NotificationSendRecoveryGroup).toHaveBeenCalledTimes(1);
     expect(eventsWithStatus("resolved")).toHaveLength(1);
+    expect(eventsWithStatus("resolved")[0].notifiedAt).toEqual(
+      expect.any(String),
+    );
+    expect(eventsWithStatus("notified")).toHaveLength(0);
     expect(states.get("r1")).toMatchObject({
       breached: false,
       notified: false,
       breachStartedAt: null,
     });
+  });
+
+  it("records resolved and error events when the recovery notification fails", async () => {
+    rules = [logRule()];
+    const previous = new Date(Date.now() - 60_000).toISOString();
+    states.set("r1", activeState(previous));
+    evaluateMock.mockImplementation(async (_span: unknown, rule: Loose) =>
+      healthyResult(rule),
+    );
+    (NotificationSendRecoveryGroup as jest.Mock).mockResolvedValue({
+      sent: false,
+      error: "smtp down",
+    });
+
+    await ErrorAlertsEvaluate();
+
+    expect(eventsWithStatus("notified")).toHaveLength(0);
+    expect(eventsWithStatus("resolved")).toHaveLength(1);
+    const errors = eventsWithStatus("error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toContain("Recovery notification failed");
+    expect(errors[0].error).toBe("smtp down");
+    expect(states.get("r1")).toMatchObject({
+      breached: false,
+      notified: false,
+      lastError: "smtp down",
+    });
+  });
+
+  it("records resolved and suppressed when the recovery notification is muted", async () => {
+    rules = [logRule()];
+    const previous = new Date(Date.now() - 60_000).toISOString();
+    states.set("r1", activeState(previous));
+    windows = [
+      {
+        id: "w1",
+        ruleId: "",
+        serviceName: "svc-a",
+        start: new Date(Date.now() - 3_600_000).toISOString(),
+        end: new Date(Date.now() + 3_600_000).toISOString(),
+        enabled: true,
+      },
+    ];
+    evaluateMock.mockImplementation(async (_span: unknown, rule: Loose) =>
+      healthyResult(rule),
+    );
+
+    await ErrorAlertsEvaluate();
+
+    expect(NotificationSendRecoveryGroup).not.toHaveBeenCalled();
+    expect(eventsWithStatus("resolved")).toHaveLength(1);
+    expect(eventsWithStatus("suppressed")).toHaveLength(1);
   });
 
   it("does not send a recovery for an episode that was never notified or opts out", async () => {
@@ -465,6 +534,195 @@ describe("ErrorAlerts lifecycle", () => {
     expect(states.has("gone")).toBe(false);
     expect(legacyOutcomes.has(OUTCOME_KEY_PREFIX + "gone")).toBe(false);
     expect(states.has("r1")).toBe(true);
+  });
+
+  it("generates collision-free fallback ids for rules without an id", async () => {
+    rules = [
+      logRule({ id: "rule-2" }),
+      { serviceName: "svc-a", threshold: 5, periodHours: 1, enabled: true },
+    ];
+
+    await ErrorAlertsEvaluate();
+
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+    expect(states.get("rule-2")).toMatchObject({
+      breached: true,
+      notified: true,
+    });
+    expect(states.get("rule-2-2")).toBeDefined();
+    expect(states.get("rule-2-2")).toMatchObject({ breached: false, notified: false });
+    expect(eventsWithStatus("error")).toHaveLength(1);
+    expect(eventsWithStatus("error")[0].ruleId).toBe("rule-2-2");
+  });
+
+  it("skips duplicate stored rule ids without overwriting state", async () => {
+    rules = [
+      logRule({ id: "r1", threshold: 5 }),
+      logRule({ id: "r1", threshold: 99 }),
+    ];
+
+    await ErrorAlertsEvaluate();
+
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+    expect(evaluateMock.mock.calls[0][1].threshold).toBe(5);
+    expect(moduleLogger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('duplicate rule id "r1"'),
+      expect.anything(),
+    );
+    expect(states.get("r1")).toMatchObject({ threshold: 5, value: 7 });
+    expect(eventsWithStatus("fired")).toHaveLength(1);
+  });
+
+  it("preserves an active breach through transient evaluation errors", async () => {
+    rules = [logRule()];
+    const started = new Date(Date.now() - 60_000).toISOString();
+    states.set("r1", activeState(started));
+    evaluateMock.mockRejectedValue(new Error("db down"));
+
+    await ErrorAlertsEvaluate();
+
+    expect(states.get("r1")).toMatchObject({
+      breached: true,
+      notified: true,
+      notifiedAt: started,
+      breachStartedAt: started,
+      lastNotifiedAt: started,
+      lastError: "db down",
+    });
+    expect(eventsWithStatus("error")).toHaveLength(1);
+
+    await ErrorAlertsEvaluate();
+    expect(eventsWithStatus("error")).toHaveLength(1);
+    expect(states.get("r1")).toMatchObject({
+      breached: true,
+      notified: true,
+      breachStartedAt: started,
+    });
+
+    evaluateMock.mockImplementation(async (_span: unknown, rule: Loose) =>
+      breachedResult(rule),
+    );
+    await ErrorAlertsEvaluate();
+    expect(eventsWithStatus("fired")).toHaveLength(0);
+    expect(NotificationSendAlertGroup).not.toHaveBeenCalled();
+    expect(states.get("r1")).toMatchObject({
+      breached: true,
+      notified: true,
+      breachStartedAt: started,
+    });
+
+    evaluateMock.mockImplementation(async (_span: unknown, rule: Loose) =>
+      healthyResult(rule),
+    );
+    await ErrorAlertsEvaluate();
+    expect(eventsWithStatus("resolved")).toHaveLength(1);
+    expect(NotificationSendRecoveryGroup).toHaveBeenCalledTimes(1);
+    expect(states.get("r1")).toMatchObject({
+      breached: false,
+      notified: false,
+      breachStartedAt: null,
+    });
+  });
+
+  it("records a new error event when the evaluation error changes", async () => {
+    rules = [logRule()];
+    states.set("r1", activeState(new Date(Date.now() - 60_000).toISOString()));
+    evaluateMock.mockRejectedValueOnce(new Error("db down"));
+    await ErrorAlertsEvaluate();
+    evaluateMock.mockRejectedValueOnce(new Error("timeout"));
+    await ErrorAlertsEvaluate();
+
+    const errors = eventsWithStatus("error");
+    expect(errors).toHaveLength(2);
+    expect(errors.map((event: Loose) => event.error)).toEqual([
+      "db down",
+      "timeout",
+    ]);
+  });
+
+  it("skips validation and prunes state for disabled rules", async () => {
+    const previous = new Date(Date.now() - 60_000).toISOString();
+    states.set("off", activeState(previous));
+    states.set("r1", activeState(previous));
+    legacyOutcomes.set(OUTCOME_KEY_PREFIX + "off", {
+      at: previous,
+      breached: true,
+      notified: true,
+    });
+    rules = [
+      logRule({ id: "off", enabled: false, threshold: -1 }),
+      logRule({ id: "r1" }),
+    ];
+
+    await ErrorAlertsEvaluate();
+
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+    expect(evaluateMock.mock.calls[0][1].id).toBe("r1");
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(states.has("off")).toBe(false);
+    expect(states.has("r1")).toBe(true);
+    expect(legacyOutcomes.has(OUTCOME_KEY_PREFIX + "off")).toBe(false);
+  });
+
+  it("warns and never reports sent when every notification group fails", async () => {
+    rules = [
+      logRule({ id: "r1", serviceName: "svc-a" }),
+      logRule({ id: "r2", serviceName: "svc-b" }),
+    ];
+    (NotificationSendAlertGroup as jest.Mock).mockResolvedValue({
+      sent: false,
+      error: "down",
+    });
+
+    await ErrorAlertsEvaluate();
+
+    expect(eventsWithStatus("error")).toHaveLength(2);
+    expect(moduleLogger.info).not.toHaveBeenCalledWith(
+      expect.stringContaining("notification group(s)"),
+      expect.anything(),
+    );
+    expect(moduleLogger.warn).toHaveBeenCalledWith(
+      expect.stringContaining("2 of 2 notification group(s) failed to send"),
+      expect.anything(),
+    );
+    expect(states.get("r1")).toMatchObject({
+      breached: true,
+      notified: false,
+      lastError: "down",
+    });
+    expect(states.get("r2")).toMatchObject({
+      breached: true,
+      notified: false,
+      lastError: "down",
+    });
+  });
+
+  it("treats a thrown group send as a failed delivery and persists state", async () => {
+    rules = [logRule()];
+    (NotificationSendAlertGroup as jest.Mock).mockRejectedValue(
+      new Error("network boom"),
+    );
+
+    await ErrorAlertsEvaluate();
+
+    const errors = eventsWithStatus("error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error).toBe("network boom");
+    expect(states.get("r1")).toMatchObject({
+      breached: true,
+      notified: false,
+      lastError: "network boom",
+    });
+  });
+
+  it("records the trimmed effective rule id on notification history", async () => {
+    rules = [logRule({ id: " r1 " })];
+
+    await ErrorAlertsEvaluate();
+
+    const notified = eventsWithStatus("notified");
+    expect(notified).toHaveLength(1);
+    expect(notified[0].ruleId).toBe("r1");
   });
 });
 

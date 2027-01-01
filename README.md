@@ -158,7 +158,7 @@ When `LOGIN_CODE_ENABLED` is set, the server mounts the cross-device "login with
 
 ### Settings applied at startup
 
-Most settings from `config.json` are re-read when the file changes (and environment variables are read at startup). The settings below are captured once, while Fastify routes/plugins are registered, init functions run or timers/schedulers are created, so **changing them requires a server restart (or a container rollout)**:
+Most settings from `config.json` are re-read when the file changes (and environment variables are read at startup). Invalid cron expressions (`LLM_RECOMMENDATION_SCHEDULE_CRON`, `STATIC_REPORT_SCHEDULE_CRON`, `MOST_CALLED_TRACES_SCHEDULE_CRON`) are rejected on reload: the previous value is kept and an error is logged; at registration an invalid expression logs an error instead of silently disabling the job. The settings below are captured once, while Fastify routes/plugins are registered, init functions run or timers/schedulers are created, so **changing them requires a server restart (or a container rollout)**:
 
 - Ingestion and request handling: `INGESTION_BODY_LIMIT_BYTES`, `INGESTION_RATE_LIMIT_MAX`, `INGESTION_RATE_LIMIT_WINDOW_SECONDS`, `LOGIN_RATE_LIMIT_MAX`, `LOGIN_RATE_LIMIT_WINDOW_SECONDS`, `LOGIN_CODE_ENABLED`, `LOGIN_CODE_APPROVE_REQUIRE_PASSWORD`, `API_TRUST_PROXY`, `CORS_POLICY_ORIGIN`.
 - Database: `DATABASE_TYPE` and the `DATABASE_POSTGRES_*` settings.
@@ -268,7 +268,7 @@ Rules are managed in the settings **Alerts** tab (admin only). Every rule define
 Type-specific fields:
 
 - **Log count**: the rule breaches when more logs than the threshold carry the selected severities; the default is `ERROR` + `FATAL`, so FATAL is counted as an error.
-- **Metric threshold**: aggregates the metric data points (`last`, `avg`, `max`, `min`) and compares them with the threshold (`>`, `>=`, `<`, `<=`).
+- **Metric threshold**: aggregates the metric data points (`last`, `avg`, `max`, `min`) and compares them with the threshold (`>`, `>=`, `<`, `<=`). Aggregation reads at most the 5,000 most recent raw metric rows in the rule window (ordered newest first); rows are fetched and parsed once per metric/service/window per evaluation cycle and shared across rules that target the same metric and period.
 - **Trace errors**: error rate (percentage of distinct traces with `statusCode = 2`) or error count, compared with `>`.
 - **Heartbeat**: breaches when no signal of the chosen type (metrics, logs or traces — optionally a specific metric) was received for the service during the period. One heartbeat rule per expected signal/service covers the freshness checks that otherwise need external cronjobs.
 
@@ -281,14 +281,16 @@ A maintenance window has an optional rule and service scope (empty = all rules/s
 ### Evaluation
 
 - The engine evaluates all enabled rules on a schedule: every `ERROR_ALERTS_EVALUATION_FREQUENCY_MINUTES` (default 15 minutes), starting `ERROR_ALERTS_STARTUP_DELAY_MINUTES` (default 1 minute) after startup.
-- A new breach sends a notification; a persisting breach repeats only when `repeatIntervalMinutes` is set. The breach lifecycle survives restarts (`alert_rule_state`).
-- When a breach clears, a `resolved` history event is recorded and a recovery notification is sent if the episode had been notified and `notifyOnRecovery` is enabled.
+- Disabled rules are kept in the settings but not validated or evaluated, and keep no state/outcome: any previous state/outcome is removed at the next evaluation and re-enabling starts a fresh lifecycle.
+- Rule and maintenance-window IDs must be unique; duplicate IDs are rejected when saving the alert settings.
+- A new breach sends a notification; a persisting breach repeats only when `repeatIntervalMinutes` is set. The breach lifecycle survives restarts (`alert_rule_state`) and across transient evaluation errors (an evaluation error preserves the active breach/notification state and repeated identical error history rows are deduplicated).
+- When a breach clears, a `resolved` history event is recorded and a recovery notification is sent if the episode had been notified and `notifyOnRecovery` is enabled. When the recovery notification is delivered, the `resolved` event stores `notifiedAt`; a failed recovery send records `resolved` followed by an `error` event.
 - The last evaluation outcome of each rule (timestamp, observed value, threshold, whether an alert was sent or suppressed, or the error encountered) is shown in the **Alerts** tab — rules are never silently skipped.
-- A disabled or failed notification send is recorded as an `error` outcome/history event, so breaches are not lost silently.
+- A disabled or failed notification send is recorded as an `error` outcome/history event, so breaches are not lost silently. Failed sends are logged with the error, and only notification groups with at least one successful delivery are reported as sent (failed groups are logged as a warning).
 
 ### Alert history
 
-Every fired/notified/resolved/suppressed/error event is stored in `alert_events` (90 days retention, pruned at most hourly) and survives restarts. The settings **Alert history** tab lists it with rule/service/status/date filters and "Load more" pagination; each entry links to the matching search page filtered over the rule period (logs with the rule severity, metrics by keyword, traces with `errorsOnly`).
+Every fired/notified/resolved/suppressed/error event is stored in `alert_events` (90 days retention, pruned at most hourly) and survives restarts. Status semantics: `fired` (new breach episode), `notified` (breach notification delivered), `resolved` (breach cleared; `notifiedAt` is set when the recovery notification was delivered), `suppressed` (notification muted by a maintenance window), `error` (invalid rule, evaluation failure or failed send). The settings **Alert history** tab lists it with rule/service/status/date filters and "Load more" pagination; each entry links to the matching search page filtered over the rule period (logs with the rule severity, metrics by keyword, traces with `errorsOnly`).
 
 ### Test notification
 
@@ -305,7 +307,7 @@ When `NOTIFICATIONS_API`/`NOTIFICATIONS_TOKEN` are not configured, the **Alerts*
 ### API
 
 - `GET /api/alerts/status` — whether the notifications integration is enabled and the last evaluation outcome of each rule
-- `GET /api/alerts/history` — paginated alert history (`ruleId`, `serviceName`, `status`, `from`, `to`, `limit`, `offset`)
+- `GET /api/alerts/history` — paginated alert history (`ruleId`, `serviceName`, `status`, `from`, `to`, `limit`, `offset`); `from`/`to` accept any JavaScript `Date.parse`-able value and are normalized to UTC ISO-8601, and a date-only `YYYY-MM-DD` means start of day UTC for `from` and end of day UTC (`23:59:59.999Z`, inclusive) for `to`
 - `POST /api/alerts/test` — send a test notification (`severity`: `info`, `warning` or `critical`)
 - `GET`/`PUT /api/settings/error-alert-rules` — alert rules and maintenance windows content
 

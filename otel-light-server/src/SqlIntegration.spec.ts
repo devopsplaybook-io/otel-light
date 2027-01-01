@@ -2362,6 +2362,68 @@ describe("SQL-level integration (sqlite)", () => {
       expect(getRes.json().settings.content).toEqual(content);
     });
 
+    it("rejects duplicate rule and maintenance window ids", async () => {
+      const sentinel = {
+        alertRules: [
+          { id: "ea-dup-sentinel", serviceName: "", threshold: 1, periodHours: 1, enabled: true },
+        ],
+      };
+      let res = await fastify.inject({
+        method: "PUT",
+        url: "/api/settings/error-alert-rules",
+        payload: { content: sentinel },
+      });
+      expect(res.statusCode).toBe(201);
+
+      res = await fastify.inject({
+        method: "PUT",
+        url: "/api/settings/error-alert-rules",
+        payload: {
+          content: {
+            alertRules: [
+              { id: "dup-1", serviceName: "", threshold: 1, periodHours: 1, enabled: true },
+              { id: "dup-1", serviceName: "", threshold: 2, periodHours: 1, enabled: true },
+            ],
+          },
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toContain('duplicate id "dup-1"');
+
+      res = await fastify.inject({
+        method: "PUT",
+        url: "/api/settings/error-alert-rules",
+        payload: {
+          content: {
+            alertRules: [],
+            maintenanceWindows: [
+              {
+                id: "wdup",
+                start: "2026-11-19T00:00:00.000Z",
+                end: "2026-11-19T01:00:00.000Z",
+                enabled: true,
+              },
+              {
+                id: "wdup",
+                start: "2026-11-19T02:00:00.000Z",
+                end: "2026-11-19T03:00:00.000Z",
+                enabled: true,
+              },
+            ],
+          },
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toContain('Maintenance window 2: duplicate id "wdup"');
+
+      const getRes = await fastify.inject({
+        method: "GET",
+        url: "/api/settings/error-alert-rules",
+      });
+      expect(getRes.statusCode).toBe(200);
+      expect(getRes.json().settings.content).toEqual(sentinel);
+    });
+
     it("validates the alerting 2.0 rule types and maintenance windows", async () => {
       const invalidContents: { content: unknown; token: string }[] = [
         {
@@ -2817,6 +2879,47 @@ describe("SQL-level integration (sqlite)", () => {
       expect(pagedRes.statusCode).toBe(200);
       expect(pagedRes.json().events).toHaveLength(1);
       expect(pagedRes.json().hasMore).toBe(true);
+    });
+
+    it("normalizes date-only history filters to UTC days", async () => {
+      const insertEvent = (id: string, eventTime: string) =>
+        runSql(
+          'INSERT INTO alert_events (id, ruleId, ruleName, ruleType, serviceName, status, severity, observedValue, thresholdValue, message, signalType, signalPath, signalQuery, eventTime, notifiedAt, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+          [
+            id,
+            "history-date-rule",
+            "history date rule",
+            "log-count",
+            "history-date-svc",
+            "fired",
+            "warning",
+            1,
+            0,
+            "fired",
+            "logs",
+            "/logs",
+            "",
+            eventTime,
+            null,
+            null,
+          ],
+        );
+      await insertEvent("history-date-1", "2026-11-19T12:00:00.000Z");
+      await insertEvent("history-date-2", "2026-11-20T12:00:00.000Z");
+
+      const dayRes = await fastify.inject({
+        method: "GET",
+        url:
+          "/api/alerts/history?ruleId=history-date-rule" +
+          "&from=2026-11-19&to=2026-11-19",
+      });
+
+      expect(dayRes.statusCode).toBe(200);
+      const ids = dayRes
+        .json()
+        .events.map((event: Loose) => event.id)
+        .sort();
+      expect(ids).toEqual(["history-date-1"]);
     });
   });
 

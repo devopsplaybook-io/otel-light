@@ -5,6 +5,8 @@ import {
   ALERT_HISTORY_DEFAULT_LIMIT,
   ALERT_HISTORY_MAX_LIMIT,
   AlertHistoryList,
+  AlertHistoryNormalizeFrom,
+  AlertHistoryNormalizeTo,
 } from "./AlertHistory";
 import { NotificationSendTest } from "../NotificationService";
 import { ALERT_SEVERITIES, AlertSeverity } from "./AlertRules";
@@ -75,8 +77,8 @@ export class ErrorAlertsRoutes {
         ruleId: query.ruleId,
         serviceName: query.serviceName,
         status: query.status,
-        from: query.from,
-        to: query.to,
+        from: query.from ? AlertHistoryNormalizeFrom(query.from) : undefined,
+        to: query.to ? AlertHistoryNormalizeTo(query.to) : undefined,
         limit,
         offset,
       });

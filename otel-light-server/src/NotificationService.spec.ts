@@ -10,6 +10,7 @@ jest.mock("./OTelContext", () => {
     initOTel: jest.fn(),
   };
   return {
+    __moduleLogger: moduleLogger,
     OTelTracer: () => ({ startSpan: () => ({ end: jest.fn() }) }),
     OTelLogger: () => logger,
     OTelMeter: () => undefined,
@@ -33,6 +34,12 @@ import {
   NotificationSendRecommendation,
   NotificationSendTest,
 } from "./NotificationService";
+
+const mockModuleLogger = (
+  jest.requireMock("./OTelContext") as {
+    __moduleLogger: { info: jest.Mock; error: jest.Mock };
+  }
+).__moduleLogger;
 
 describe("NotificationService", () => {
   let clientStub: {
@@ -182,13 +189,46 @@ describe("NotificationService", () => {
       clientStub.isEnabled.mockReturnValue(true);
       clientStub.info.mockResolvedValue({ id: "n1" });
 
-      await NotificationSendRecommendation(24, "analysis text", "do this");
+      const result = await NotificationSendRecommendation(
+        24,
+        "analysis text",
+        "do this",
+      );
 
+      expect(result).toEqual({ sent: true });
       expect(clientStub.info).toHaveBeenCalledTimes(1);
       const [title, body] = clientStub.info.mock.calls[0];
       expect(title).toContain("24h");
       expect(body).toContain("## Analysis\nanalysis text");
       expect(body).toContain("## Recommendations\ndo this");
+    });
+
+    it("reports a failed send when the client returns nothing", async () => {
+      clientStub.isEnabled.mockReturnValue(true);
+      clientStub.info.mockResolvedValue(null);
+
+      const result = await NotificationSendRecommendation(24, "a", "r");
+
+      expect(result).toEqual({
+        sent: false,
+        error: "notification send failed",
+      });
+      expect(mockModuleLogger.error).toHaveBeenCalledWith(
+        expect.stringContaining("LLM recommendation notification failed"),
+      );
+    });
+
+    it("reports and logs a thrown send error", async () => {
+      clientStub.isEnabled.mockReturnValue(true);
+      clientStub.info.mockRejectedValue(new Error("boom"));
+
+      const result = await NotificationSendRecommendation(24, "a", "r");
+
+      expect(result).toEqual({ sent: false, error: "boom" });
+      expect(mockModuleLogger.error).toHaveBeenCalledWith(
+        expect.stringContaining("boom"),
+        expect.any(Error),
+      );
     });
 
     it("appends the per-service error digest when provided", async () => {
@@ -222,9 +262,14 @@ describe("NotificationService", () => {
     it("sends nothing when the integration is disabled", async () => {
       clientStub.isEnabled.mockReturnValue(false);
 
-      await NotificationSendRecommendation(24, "a", "r");
+      const result = await NotificationSendRecommendation(24, "a", "r");
 
+      expect(result).toEqual({
+        sent: false,
+        error: "notifications disabled",
+      });
       expect(clientStub.info).not.toHaveBeenCalled();
+      expect(mockModuleLogger.error).not.toHaveBeenCalled();
     });
   });
 });

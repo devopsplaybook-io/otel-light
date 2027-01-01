@@ -84,14 +84,44 @@ export function ScheduledJobRunDelayed(
   }, totalDelayMs).unref();
 }
 
+export function ScheduledJobValidateCron(cronExpr: string): boolean {
+  if (typeof cronExpr !== "string" || !cronExpr.trim()) {
+    return false;
+  }
+  try {
+    const job = schedule.scheduleJob(cronExpr, () => undefined);
+    if (!job) {
+      return false;
+    }
+    job.cancel();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function ScheduledJobRegisterCron(
   name: string,
   cronExpr: string,
   jitterMinutes: number,
   waitMinutes: number,
   run: () => Promise<void>,
-): schedule.Job {
-  return schedule.scheduleJob(cronExpr, () => {
-    ScheduledJobRunDelayed(name, 0, jitterMinutes, waitMinutes, run);
-  });
+): schedule.Job | null {
+  try {
+    const job = schedule.scheduleJob(cronExpr, () => {
+      ScheduledJobRunDelayed(name, 0, jitterMinutes, waitMinutes, run);
+    });
+    if (!job) {
+      logger.error(
+        `Scheduled job "${name}" could not be scheduled: invalid cron expression "${cronExpr}"`,
+      );
+      return null;
+    }
+    return job;
+  } catch (err) {
+    logger.error(
+      `Scheduled job "${name}" could not be scheduled: invalid cron expression "${cronExpr}" (${err?.message || err})`,
+    );
+    return null;
+  }
 }

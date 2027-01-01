@@ -417,9 +417,22 @@ export function ValidateAlertRulesContent(content: unknown): string[] {
   if (root.alertRules.length > ALERT_MAX_RULES) {
     issues.push(`alertRules must contain at most ${ALERT_MAX_RULES} rules`);
   }
+  const ruleIds = new Set<string>();
   root.alertRules.forEach((rule, idx) => {
     for (const issue of AlertRuleIssues(rule)) {
       issues.push(`Rule ${idx + 1}: ${issue}`);
+    }
+    const id =
+      rule && typeof rule === "object" && !Array.isArray(rule) &&
+      typeof (rule as { id?: unknown }).id === "string"
+        ? (rule as { id: string }).id.trim()
+        : "";
+    if (id) {
+      if (ruleIds.has(id)) {
+        issues.push(`Rule ${idx + 1}: duplicate id "${id}"`);
+      } else {
+        ruleIds.add(id);
+      }
     }
   });
   if (root.maintenanceWindows !== undefined) {
@@ -431,9 +444,22 @@ export function ValidateAlertRulesContent(content: unknown): string[] {
           `maintenanceWindows must contain at most ${ALERT_MAX_MAINTENANCE_WINDOWS} windows`,
         );
       }
+      const windowIds = new Set<string>();
       root.maintenanceWindows.forEach((window, idx) => {
         for (const issue of AlertMaintenanceWindowIssues(window)) {
           issues.push(`Maintenance window ${idx + 1}: ${issue}`);
+        }
+        const id =
+          window && typeof window === "object" && !Array.isArray(window) &&
+          typeof (window as { id?: unknown }).id === "string"
+            ? (window as { id: string }).id.trim()
+            : "";
+        if (id) {
+          if (windowIds.has(id)) {
+            issues.push(`Maintenance window ${idx + 1}: duplicate id "${id}"`);
+          } else {
+            windowIds.add(id);
+          }
         }
       });
     }

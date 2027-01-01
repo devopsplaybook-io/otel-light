@@ -10,6 +10,7 @@ jest.mock("./ErrorAlerts", () => ({
 }));
 
 jest.mock("./AlertHistory", () => ({
+  ...jest.requireActual("./AlertHistory"),
   ALERT_HISTORY_DEFAULT_LIMIT: 100,
   ALERT_HISTORY_MAX_LIMIT: 500,
   AlertHistoryList: jest.fn(),
@@ -117,6 +118,37 @@ describe("ErrorAlertsRoutes", () => {
         limit: 10,
         offset: 20,
       });
+    });
+
+    it("normalizes date-only and offset from/to values to UTC ISO", async () => {
+      const res = await fastify.inject({
+        method: "GET",
+        url: "/api/alerts/history?from=2026-11-01&to=2026-11-20",
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(AlertHistoryList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: "2026-11-01T00:00:00.000Z",
+          to: "2026-11-20T23:59:59.999Z",
+        }),
+      );
+
+      const offsetRes = await fastify.inject({
+        method: "GET",
+        url:
+          "/api/alerts/history?from=" +
+          encodeURIComponent("2026-11-20T02:00:00+02:00") +
+          "&to=" +
+          encodeURIComponent("2026-11-20T05:00:00+02:00"),
+      });
+      expect(offsetRes.statusCode).toBe(200);
+      expect(AlertHistoryList).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          from: "2026-11-20T00:00:00.000Z",
+          to: "2026-11-20T03:00:00.000Z",
+        }),
+      );
     });
 
     it("uses the default limit and offset when none are provided", async () => {

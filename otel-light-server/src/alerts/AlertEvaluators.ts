@@ -23,14 +23,20 @@ export interface AlertEvaluationResult {
   message: string;
 }
 
+export const ALERT_METRIC_SCAN_LIMIT = 5000;
+
+export type AlertMetricPoint = { time: number; value: number };
+export type AlertMetricPointsCache = Map<string, AlertMetricPoint[]>;
+
 export async function AlertRuleEvaluate(
   span: Span,
   rule: AlertRule,
   nowMs: number,
+  metricCache?: AlertMetricPointsCache,
 ): Promise<AlertEvaluationResult> {
   switch (rule.type) {
     case "metric-threshold":
-      return AlertEvaluateMetricThreshold(span, rule, nowMs);
+      return AlertEvaluateMetricThreshold(span, rule, nowMs, metricCache);
     case "trace-errors":
       return AlertEvaluateTraceErrors(span, rule, nowMs);
     case "heartbeat":
@@ -193,40 +199,46 @@ async function AlertEvaluateMetricThreshold(
   span: Span,
   rule: AlertMetricThresholdRule,
   nowMs: number,
+  metricCache?: AlertMetricPointsCache,
 ): Promise<AlertEvaluationResult> {
   const link = AlertSignalLink(rule);
   const { startNs, endNs } = alertWindow(rule.periodHours, nowMs);
   const dbType = DbUtilsGetType();
   const serviceName = rule.serviceName?.trim() || null;
-  const params: unknown[] = [startNs, endNs, rule.metricName];
-  if (serviceName) {
-    params.push(serviceName);
-  }
-  const serviceFilter = serviceName
-    ? ` AND ${dbType === "postgres" ? '"serviceName"' : "serviceName"} = ${alertPlaceholder(dbType, 4)}`
-    : "";
-  const sql =
-    dbType === "postgres"
-      ? `SELECT "time", "type", "rawMetric" FROM metrics WHERE "time" >= $1 AND "time" < $2 AND "name" = $3${serviceFilter} ORDER BY "time" DESC LIMIT 5000`
-      : `SELECT time, type, rawMetric FROM metrics WHERE time >= ? AND time < ? AND name = ?${serviceFilter} ORDER BY time DESC LIMIT 5000`;
-  const rows = await DbUtilsQuerySQL(span, sql, params);
-  // Rows come newest first; sort every data point so `last` really is the
-  // most recent sample across metric records.
-  const points: { time: number; value: number }[] = [];
-  for (const row of rows || []) {
-    let raw: unknown;
-    try {
-      raw = JSON.parse(String(row.rawMetric));
-    } catch {
-      continue;
+  const cacheKey = `${startNs}:${endNs}:${serviceName ?? ""}:${rule.metricName}`;
+  let points = metricCache?.get(cacheKey);
+  if (!points) {
+    const params: unknown[] = [startNs, endNs, rule.metricName];
+    if (serviceName) {
+      params.push(serviceName);
     }
-    for (const point of AlertMetricValuesFromRaw(raw, Number(row.time))) {
-      if (point.time >= startNs && point.time < endNs) {
-        points.push(point);
+    const serviceFilter = serviceName
+      ? ` AND ${dbType === "postgres" ? '"serviceName"' : "serviceName"} = ${alertPlaceholder(dbType, 4)}`
+      : "";
+    const sql =
+      dbType === "postgres"
+        ? `SELECT "time", "type", "rawMetric" FROM metrics WHERE "time" >= $1 AND "time" < $2 AND "name" = $3${serviceFilter} ORDER BY "time" DESC LIMIT ${ALERT_METRIC_SCAN_LIMIT}`
+        : `SELECT time, type, rawMetric FROM metrics WHERE time >= ? AND time < ? AND name = ?${serviceFilter} ORDER BY time DESC LIMIT ${ALERT_METRIC_SCAN_LIMIT}`;
+    const rows = await DbUtilsQuerySQL(span, sql, params);
+    // Rows come newest first; sort every data point so `last` really is the
+    // most recent sample across metric records.
+    points = [];
+    for (const row of rows || []) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(String(row.rawMetric));
+      } catch {
+        continue;
+      }
+      for (const point of AlertMetricValuesFromRaw(raw, Number(row.time))) {
+        if (point.time >= startNs && point.time < endNs) {
+          points.push(point);
+        }
       }
     }
+    points.sort((left, right) => left.time - right.time);
+    metricCache?.set(cacheKey, points);
   }
-  points.sort((left, right) => left.time - right.time);
   const values = points.map((point) => point.value);
   const threshold = Number(rule.threshold);
   const value = AlertMetricAggregate(values, rule.aggregation);
