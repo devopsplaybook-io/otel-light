@@ -21,6 +21,10 @@ jest.mock("./AnalyticsUtils", () => ({
   AnalyticsUtilsCompressJson: jest.fn(),
 }));
 
+jest.mock("./AnalyticsCache", () => ({
+  AnalyticsCacheFilterMetricsNames: jest.fn(() => []),
+}));
+
 // ---------------------------------------------------------------------------
 // Imports
 // ---------------------------------------------------------------------------
@@ -28,6 +32,7 @@ import { DbUtilsNoTelemetryQuerySQL } from "../utils-std-ts/DbUtilsNoTelemetry";
 import { AuthHasScope } from "@devopsplaybook.io/common-utils";
 import { AnalyticsUtilsCompressJson } from "./AnalyticsUtils";
 import { AnalyticsMetricsRoutes } from "./AnalyticsMetricsRoutes";
+import { AnalyticsCacheFilterMetricsNames } from "./AnalyticsCache";
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -259,5 +264,89 @@ describe("AnalyticsMetricsRoutes GET /analytics/metrics", () => {
     const body = JSON.parse(res.body);
     expect(body).toHaveProperty("compressed", true);
     expect(body).toHaveProperty("metrics");
+  });
+
+  // --- M8: time and cursor validation ---
+  it.each([
+    "from=abc",
+    "to=12x",
+    "from=Infinity",
+    "from=1&from=2",
+  ])("rejects invalid time parameters on list (%s) without querying", async (qs) => {
+    const res = await fastify.inject({
+      method: "GET",
+      url: `/analytics/metrics?${qs}`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: "Invalid from/to" });
+    expect(DbUtilsNoTelemetryQuerySQL).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["afterTime=abc", "Invalid afterTime"],
+    ["beforeTime=abc", "Invalid beforeTime"],
+    ["afterTime=Infinity", "Invalid afterTime"],
+  ])("rejects invalid cursor parameters (%s)", async (qs, error) => {
+    const res = await fastify.inject({
+      method: "GET",
+      url: `/analytics/metrics?${qs}`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error });
+    expect(DbUtilsNoTelemetryQuerySQL).not.toHaveBeenCalled();
+  });
+
+  it("coerces valid numeric string time and cursor parameters to numbers", async () => {
+    const res = await fastify.inject({
+      method: "GET",
+      url: "/analytics/metrics?from=1000&to=2000&afterTime=1500&beforeTime=1900",
+    });
+    expect(res.statusCode).toBe(200);
+    const [sql, params]: [string, unknown[]] = (
+      DbUtilsNoTelemetryQuerySQL as jest.Mock
+    ).mock.calls[0];
+    expect(params).toEqual([1000, 2000, 1500, 1900]);
+    for (const value of params) {
+      expect(typeof value).toBe("number");
+    }
+    expect((sql.match(/\?/g) || []).length).toBe(params.length);
+  });
+
+  it.each([
+    "from=abc",
+    "to=12x",
+    "from=Infinity",
+    "from=1&from=2",
+  ])("rejects invalid time parameters on /names (%s)", async (qs) => {
+    const spy = AnalyticsCacheFilterMetricsNames as jest.Mock;
+    spy.mockReturnValue([]);
+    const res = await fastify.inject({
+      method: "GET",
+      url: `/analytics/metrics/names?${qs}`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: "Invalid from/to" });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("passes parsed numbers or undefined to the /names cache filter", async () => {
+    const spy = AnalyticsCacheFilterMetricsNames as jest.Mock;
+    spy.mockReturnValue([]);
+
+    const valid = await fastify.inject({
+      method: "GET",
+      url: "/analytics/metrics/names?from=1000&to=2000&serviceName=svc&keywords=k",
+    });
+    expect(valid.statusCode).toBe(200);
+    expect(spy.mock.calls[0]).toEqual(["svc", "k", 1000, 2000]);
+    expect(typeof spy.mock.calls[0][2]).toBe("number");
+    expect(typeof spy.mock.calls[0][3]).toBe("number");
+
+    const plain = await fastify.inject({
+      method: "GET",
+      url: "/analytics/metrics/names?serviceName=svc",
+    });
+    expect(plain.statusCode).toBe(200);
+    expect(spy.mock.calls[1]).toEqual(["svc", undefined, undefined, undefined]);
   });
 });

@@ -36,14 +36,13 @@ import {
 import { SettingsRoutes } from "./settings/SettingsRoutes";
 import {
   AuthInit,
-  AuthSessionPolicyLog,
   AuthSetOTel,
-  FastifyErrorHandlerRegister,
   UsersApiTokensDataSetOTel,
   UsersDataSetOTel,
   UsersRoutes,
 } from "@devopsplaybook.io/common-utils";
-import { ScheduledJobSetOverlapWaitMinutes } from "./ScheduledJobs";
+import { AppConfigApplyRuntimeSettings } from "./AppConfigReload";
+import { HttpErrorHandlerRegister } from "./HttpErrorHandler";
 import { StaticAssetsSetHeaders } from "./StaticAssets";
 import { DbUtilsSetOTel, DbUtilsInit } from "./utils-std-ts/DbUtils";
 import { DbUtilsNoTelemetrySetLogger } from "./utils-std-ts/DbUtilsNoTelemetry";
@@ -62,19 +61,24 @@ Promise.resolve().then(async () => {
   //
   const config = new Config();
   await config.reload();
-  ScheduledJobSetOverlapWaitMinutes(config.SCHEDULED_JOB_OVERLAP_WAIT_MINUTES);
-  AuthSessionPolicyLog(config, {
-    app: "otel-light",
-    logger: (message: string) => logger.info(message),
-  });
+  AppConfigApplyRuntimeSettings(config, (message: string) =>
+    logger.info(message),
+  );
   watchFile(config.CONFIG_FILE, () => {
     logger.info(`Config updated: ${config.CONFIG_FILE}`);
     // common-utils 2.x rejects reload() on an invalid value: keep serving
     // with the previous configuration instead of dying on an unhandled
     // rejection from the file watcher.
-    config.reload().catch((error: Error) => {
-      logger.error(`Config reload failed: ${error.message}`);
-    });
+    config
+      .reload()
+      .then(() => {
+        AppConfigApplyRuntimeSettings(config, (message: string) =>
+          logger.info(message),
+        );
+      })
+      .catch((error: Error) => {
+        logger.error(`Config reload failed: ${error.message}`);
+      });
   });
 
   OTelSetTracer(new StandardTracer(config));
@@ -128,7 +132,7 @@ Promise.resolve().then(async () => {
   });
   // Server-side (5xx) failures log their details and answer a generic body;
   // client errors (4xx) keep their validation message and code.
-  FastifyErrorHandlerRegister(fastify);
+  HttpErrorHandlerRegister(fastify);
 
   await fastify.register(fastifyCompress, {
     global: true,

@@ -7,9 +7,10 @@ import {
   AnalyticsUtilsCompressJson,
   AnalyticsUtilsGetDefaultFromTime,
   AnalyticsUtilsGetSQLVariable,
-  AnalyticsUtilsGetTimeParam,
   AnalyticsUtilsParsePositiveInt,
+  AnalyticsUtilsParseTimeParam,
   AnalyticsUtilsResultLimitMetrics,
+  AnalyticsUtilsValidateTimeParams,
 } from "./AnalyticsUtils";
 import { DbUtilsGetType } from "../utils-std-ts/DbUtils";
 
@@ -34,26 +35,49 @@ export class AnalyticsMetricsRoutes {
       } catch {
         return;
       }
+      const timeParams = AnalyticsUtilsValidateTimeParams(
+        req.query.from,
+        req.query.to,
+      );
+      if ("error" in timeParams) {
+        return res.status(400).send({ error: timeParams.error });
+      }
+      const isRefresh = req.query.afterTime !== undefined;
+      let afterTime: number | undefined;
+      if (isRefresh) {
+        const parsed = AnalyticsUtilsParseTimeParam(req.query.afterTime);
+        if (typeof parsed !== "number") {
+          return res.status(400).send({ error: "Invalid afterTime" });
+        }
+        afterTime = parsed;
+      }
+      let beforeTime: number | undefined;
+      if (req.query.beforeTime !== undefined) {
+        const parsed = AnalyticsUtilsParseTimeParam(req.query.beforeTime);
+        if (typeof parsed !== "number") {
+          return res.status(400).send({ error: "Invalid beforeTime" });
+        }
+        beforeTime = parsed;
+      }
       const dbType = DbUtilsGetType();
       const sqlParams = [];
-      const fromTime = req.query.from || AnalyticsUtilsGetDefaultFromTime();
-      const isRefresh = req.query.afterTime !== undefined;
+      const fromTime = timeParams.from ?? AnalyticsUtilsGetDefaultFromTime();
       let sqlWhere =
         " WHERE time >= " +
         AnalyticsUtilsGetSQLVariable(dbType, sqlParams.length + 1);
-      sqlParams.push(AnalyticsUtilsGetTimeParam(fromTime));
+      sqlParams.push(fromTime);
 
-      if (req.query.to) {
+      if (timeParams.to !== undefined) {
         sqlWhere +=
           " AND time <= " +
           AnalyticsUtilsGetSQLVariable(dbType, sqlParams.length + 1);
-        sqlParams.push(AnalyticsUtilsGetTimeParam(req.query.to));
+        sqlParams.push(timeParams.to);
       }
       if (isRefresh) {
         sqlWhere +=
           " AND time > " +
           AnalyticsUtilsGetSQLVariable(dbType, sqlParams.length + 1);
-        sqlParams.push(AnalyticsUtilsGetTimeParam(req.query.afterTime));
+        sqlParams.push(afterTime);
       }
       if (req.query.serviceName && String(req.query.serviceName).trim()) {
         sqlWhere +=
@@ -69,11 +93,11 @@ export class AnalyticsMetricsRoutes {
       }
 
       // Cursor-based pagination: fetch records older than beforeTime
-      if (req.query.beforeTime) {
+      if (beforeTime !== undefined) {
         sqlWhere +=
           " AND time < " +
           AnalyticsUtilsGetSQLVariable(dbType, sqlParams.length + 1);
-        sqlParams.push(AnalyticsUtilsGetTimeParam(req.query.beforeTime));
+        sqlParams.push(beforeTime);
       }
 
       const resultLimit =
@@ -139,11 +163,19 @@ export class AnalyticsMetricsRoutes {
         return;
       }
 
+      const timeParams = AnalyticsUtilsValidateTimeParams(
+        req.query.from,
+        req.query.to,
+      );
+      if ("error" in timeParams) {
+        return res.status(400).send({ error: timeParams.error });
+      }
+
       const names = AnalyticsCacheFilterMetricsNames(
         req.query.serviceName,
         req.query.keywords,
-        AnalyticsUtilsGetTimeParam(req.query.from) as number | undefined,
-        AnalyticsUtilsGetTimeParam(req.query.to) as number | undefined,
+        timeParams.from,
+        timeParams.to,
       );
 
       const response = {

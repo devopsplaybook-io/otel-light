@@ -13,7 +13,6 @@ import * as path from "path";
 jest.mock("@devopsplaybook.io/common-utils", () => ({
   ...jest.requireActual("@devopsplaybook.io/common-utils"),
   AuthGetLiveUser: jest.fn(),
-  AuthMustBeAuthenticated: jest.fn(),
 }));
 
 // Pass-through spy: the real query still runs, but the test can inspect the
@@ -54,10 +53,7 @@ jest.mock("../OTelContext", () => {
   };
 });
 
-import {
-  AuthGetLiveUser,
-  AuthMustBeAuthenticated,
-} from "@devopsplaybook.io/common-utils";
+import { AuthGetLiveUser } from "@devopsplaybook.io/common-utils";
 import {
   convertToPostgresPlaceholders,
   DbUtilsExecSQL,
@@ -80,24 +76,10 @@ function testSpan(): Loose {
   return OTelTracer().startSpan("test");
 }
 
-function sendUnauthenticated(res: Loose): void {
-  res
-    .status(401)
-    .send({ error: "Authentication Required", code: "UNAUTHENTICATED" });
-  throw new Error("Authentication Required");
-}
-
 function mockAuthUser(
   user: { id: string; role: "admin" | "user"; scopes: string[] } | null,
 ): void {
   (AuthGetLiveUser as jest.Mock).mockResolvedValue(user);
-  (AuthMustBeAuthenticated as jest.Mock).mockImplementation(
-    async (_req: unknown, res: Loose) => {
-      if (!user) {
-        sendUnauthenticated(res);
-      }
-    },
-  );
 }
 
 describe("SavedViewsRoutes (real sqlite)", () => {
@@ -172,7 +154,7 @@ describe("SavedViewsRoutes (real sqlite)", () => {
     return Number(rows[0].c);
   };
 
-  it("requires authentication for every endpoint", async () => {
+  it("requires authentication for every endpoint with a single live-user lookup", async () => {
     mockAuthUser(null);
     for (const request of [
       { method: "GET" as const, url: "/api/saved-views" },
@@ -184,8 +166,14 @@ describe("SavedViewsRoutes (real sqlite)", () => {
       { method: "PATCH" as const, url: "/api/saved-views/view-1", payload: {} },
       { method: "DELETE" as const, url: "/api/saved-views/view-1" },
     ]) {
+      (AuthGetLiveUser as jest.Mock).mockClear();
       const res = await fastify.inject(request);
       expect(res.statusCode).toBe(401);
+      expect(res.json()).toEqual({
+        error: "Authentication Required",
+        code: "UNAUTHENTICATED",
+      });
+      expect(AuthGetLiveUser).toHaveBeenCalledTimes(1);
     }
   });
 
@@ -212,25 +200,37 @@ describe("SavedViewsRoutes (real sqlite)", () => {
       shared: 0,
     });
 
+    (AuthGetLiveUser as jest.Mock).mockClear();
     const res = await fastify.inject({ method: "GET", url: "/api/saved-views" });
     expect(res.statusCode).toBe(200);
-    expect(
-      res
-        .json()
-        .views.map((view: Loose) => view.id)
-        .sort(),
-    ).toEqual(["other-shared", "own-private", "own-shared"]);
+    expect(AuthGetLiveUser).toHaveBeenCalledTimes(1);
+    const views = res.json().views as Loose[];
+    expect(views.map((view) => view.id).sort()).toEqual([
+      "other-shared",
+      "own-private",
+      "own-shared",
+    ]);
+    const byId = Object.fromEntries(views.map((view) => [view.id, view]));
+    expect(byId["own-private"].userId).toBe(OWNER.id);
+    expect(byId["own-shared"].userId).toBe(OWNER.id);
+    expect("userId" in byId["other-shared"]).toBe(false);
 
     const calls = listCalls();
     expect(calls).toHaveLength(1);
     const sql = String(calls[0][1]);
     const params = calls[0][2] as unknown[];
-    expect(params).toEqual([OWNER.id]);
-    expect((sql.match(/\?/g) || []).length).toBe(1);
+    expect(params).toEqual([OWNER.id, 200]);
+    expect((sql.match(/\?/g) || []).length).toBe(2);
+    expect(sql).toContain(
+      "SELECT id, userId, name, signalType, query, shared, dateCreated, dateUpdated FROM saved_views",
+    );
+    expect(sql).not.toContain("SELECT *");
+    expect(sql).toContain("ORDER BY name ASC, dateCreated ASC LIMIT ?");
     expect(sql).not.toMatch(/userId"?\s*=\s*1/);
     // On PostgreSQL the same `?` is rewritten to `$1` and the VARCHAR userId
     // column is compared to a bound text parameter (no integer literal).
     expect(convertToPostgresPlaceholders(sql)).toContain("userId = $1");
+    expect(convertToPostgresPlaceholders(sql)).toContain("LIMIT $2");
   });
 
   it("filters by signalType without shifting the bound parameters", async () => {
@@ -277,10 +277,11 @@ describe("SavedViewsRoutes (real sqlite)", () => {
     expect(calls).toHaveLength(1);
     const sql = String(calls[0][1]);
     const params = calls[0][2] as unknown[];
-    expect(params).toEqual([OWNER.id, "traces"]);
-    expect((sql.match(/\?/g) || []).length).toBe(2);
+    expect(params).toEqual([OWNER.id, "traces", 200]);
+    expect((sql.match(/\?/g) || []).length).toBe(3);
     expect(sql).toContain("signalType = ?");
     expect(convertToPostgresPlaceholders(sql)).toContain("signalType = $2");
+    expect(convertToPostgresPlaceholders(sql)).toContain("LIMIT $3");
 
     const bad = await fastify.inject({
       method: "GET",
@@ -424,5 +425,39 @@ describe("SavedViewsRoutes (real sqlite)", () => {
       [],
     );
     expect(remaining.map((row: Loose) => row.id)).toEqual(["view-other"]);
+  });
+
+  it("caps the list at 200 views and returns them ordered by name", async () => {
+    for (let i = 0; i < 205; i++) {
+      await seedView({
+        id: `bulk-${String(i).padStart(3, "0")}`,
+        name: `View ${String(i).padStart(3, "0")}`,
+      });
+    }
+    const res = await fastify.inject({ method: "GET", url: "/api/saved-views" });
+    expect(res.statusCode).toBe(200);
+    const views = res.json().views as Loose[];
+    expect(views).toHaveLength(200);
+    expect(views[0].name).toBe("View 000");
+    expect(views[199].name).toBe("View 199");
+  });
+
+  it("uses explicit columns when loading a single view", async () => {
+    await seedView({ id: "view-own" });
+    const res = await fastify.inject({
+      method: "PATCH",
+      url: "/api/saved-views/view-own",
+      payload: { name: "Renamed" },
+    });
+    expect(res.statusCode).toBe(200);
+    const getCalls = (DbUtilsQuerySQL as jest.Mock).mock.calls.filter((call) =>
+      String(call[1]).includes("WHERE id = ?"),
+    );
+    expect(getCalls).toHaveLength(1);
+    const sql = String(getCalls[0][1]);
+    expect(sql).toContain(
+      "SELECT id, userId, name, signalType, query, shared, dateCreated, dateUpdated FROM saved_views",
+    );
+    expect(sql).not.toContain("SELECT *");
   });
 });

@@ -3,7 +3,6 @@ import { randomUUID } from "crypto";
 import {
   AUTH_ERROR_CODE_FORBIDDEN,
   AuthGetLiveUser,
-  AuthMustBeAuthenticated,
 } from "@devopsplaybook.io/common-utils";
 import { OTelRequestSpan } from "../OTelContext";
 import {
@@ -16,6 +15,17 @@ import { SavedView } from "../model/SavedView";
 const SIGNAL_TYPES = ["logs", "traces"];
 const NAME_MAX_LENGTH = 100;
 const QUERY_MAX_LENGTH = 4_000;
+const SAVED_VIEWS_MAX = 200;
+const VIEW_COLUMNS = [
+  "id",
+  "userId",
+  "name",
+  "signalType",
+  "query",
+  "shared",
+  "dateCreated",
+  "dateUpdated",
+];
 
 interface SavedViewInput {
   name?: unknown;
@@ -56,6 +66,21 @@ function validateShared(value: unknown): string | null {
   return null;
 }
 
+// Single live-user check shared by all four handlers: common-utils caches the
+// user per request, and answering 401 here replaces the separate
+// AuthMustBeAuthenticated guard + AuthGetLiveUser pair.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function SavedViewsRequireLiveUser(req: any, res: any) {
+  const user = await AuthGetLiveUser(req);
+  if (!user) {
+    res
+      .status(401)
+      .send({ error: "Authentication Required", code: "UNAUTHENTICATED" });
+    return null;
+  }
+  return user;
+}
+
 // Returns the stored view only when the live user owns it; answers 404 for
 // an unknown id and 403 for another user's view.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -86,16 +111,9 @@ export class SavedViewsRoutes {
     fastify.get<{ Querystring: { signalType?: string } }>(
       "/",
       async (req, res) => {
-        try {
-          await AuthMustBeAuthenticated(req, res);
-        } catch {
-          return;
-        }
-        const user = await AuthGetLiveUser(req);
+        const user = await SavedViewsRequireLiveUser(req, res);
         if (!user) {
-          return res
-            .status(401)
-            .send({ error: "Authentication Required", code: "UNAUTHENTICATED" });
+          return;
         }
         const signalType = String(req.query.signalType ?? "").trim();
         if (signalType && validateSignalType(signalType)) {
@@ -104,17 +122,29 @@ export class SavedViewsRoutes {
         const dbType = DbUtilsGetType();
         const q = (ident: string) =>
           dbType === "postgres" ? `"${ident}"` : ident;
+        const columns = VIEW_COLUMNS.map(q).join(", ");
         const params: unknown[] = [user.id];
         let sql =
-          `SELECT * FROM saved_views WHERE (${q("userId")} = ? OR ${q("shared")} = 1)`;
+          `SELECT ${columns} FROM saved_views WHERE (${q("userId")} = ? OR ${q("shared")} = 1)`;
         if (signalType) {
           params.push(signalType);
           sql += ` AND ${q("signalType")} = ?`;
         }
-        sql += ` ORDER BY ${q("name")} ASC, ${q("dateCreated")} ASC`;
+        sql += ` ORDER BY ${q("name")} ASC, ${q("dateCreated")} ASC LIMIT ?`;
+        params.push(SAVED_VIEWS_MAX);
         const rows = await DbUtilsQuerySQL(OTelRequestSpan(req), sql, params);
         return res.status(200).send({
-          views: (rows || []).map((row) => new SavedView(row)),
+          views: (rows || []).map((row) => {
+            const view = new SavedView(row);
+            if (row.userId !== user.id) {
+              // Never expose another user's id on a shared view: the web UI
+              // only needs to know it is not the owner (read-only).
+              const sharedView: Record<string, unknown> = { ...view };
+              delete sharedView.userId;
+              return sharedView;
+            }
+            return view;
+          }),
         });
       },
     );
@@ -136,16 +166,9 @@ export class SavedViewsRoutes {
         },
       },
       async (req, res) => {
-        try {
-          await AuthMustBeAuthenticated(req, res);
-        } catch {
-          return;
-        }
-        const user = await AuthGetLiveUser(req);
+        const user = await SavedViewsRequireLiveUser(req, res);
         if (!user) {
-          return res
-            .status(401)
-            .send({ error: "Authentication Required", code: "UNAUTHENTICATED" });
+          return;
         }
         const body = req.body || {};
         const issues = [
@@ -200,16 +223,9 @@ export class SavedViewsRoutes {
         },
       },
       async (req, res) => {
-        try {
-          await AuthMustBeAuthenticated(req, res);
-        } catch {
-          return;
-        }
-        const user = await AuthGetLiveUser(req);
+        const user = await SavedViewsRequireLiveUser(req, res);
         if (!user) {
-          return res
-            .status(401)
-            .send({ error: "Authentication Required", code: "UNAUTHENTICATED" });
+          return;
         }
         const existing = await loadOwnedView(req, res, user.id);
         if (!existing) {
@@ -241,16 +257,9 @@ export class SavedViewsRoutes {
     );
 
     fastify.delete<{ Params: { id: string } }>("/:id", async (req, res) => {
-      try {
-        await AuthMustBeAuthenticated(req, res);
-      } catch {
-        return;
-      }
-      const user = await AuthGetLiveUser(req);
+      const user = await SavedViewsRequireLiveUser(req, res);
       if (!user) {
-        return res
-          .status(401)
-          .send({ error: "Authentication Required", code: "UNAUTHENTICATED" });
+        return;
       }
       const existing = await loadOwnedView(req, res, user.id);
       if (!existing) {
@@ -270,8 +279,10 @@ export class SavedViewsRoutes {
 
 const SQL_QUERIES = {
   GET_VIEW: {
-    postgres: 'SELECT * FROM saved_views WHERE "id" = $1',
-    sqlite: "SELECT * FROM saved_views WHERE id = ?",
+    postgres:
+      'SELECT "id", "userId", "name", "signalType", "query", "shared", "dateCreated", "dateUpdated" FROM saved_views WHERE "id" = $1',
+    sqlite:
+      "SELECT id, userId, name, signalType, query, shared, dateCreated, dateUpdated FROM saved_views WHERE id = ?",
   },
   INSERT_VIEW: {
     postgres:

@@ -10,8 +10,10 @@ import {
   AnalyticsUtilsCompressJson,
   AnalyticsUtilsGetDefaultFromTime24h,
   AnalyticsUtilsGetSQLVariable,
-  AnalyticsUtilsGetTimeParam,
   AnalyticsUtilsParseOffset,
+  AnalyticsUtilsParsePositiveInt,
+  AnalyticsUtilsParseTimeParam,
+  AnalyticsUtilsValidateTimeParams,
 } from "./AnalyticsUtils";
 import { DbUtilsGetType } from "../utils-std-ts/DbUtils";
 import {
@@ -31,6 +33,32 @@ import {
 } from "./AnalyticsExport";
 
 const PAGE_SIZE = 200;
+const DETAIL_LIMIT_DEFAULT = 1000;
+const DETAIL_LIMIT_MAX = 1000;
+
+function parseDetailPaging(query: {
+  limit?: unknown;
+  offset?: unknown;
+}): { limit: number; offset: number } | { error: string } {
+  let limit = DETAIL_LIMIT_DEFAULT;
+  const rawLimit = query.limit;
+  if (
+    rawLimit !== undefined &&
+    rawLimit !== null &&
+    String(rawLimit).trim() !== ""
+  ) {
+    const parsed = AnalyticsUtilsParsePositiveInt(rawLimit, DETAIL_LIMIT_MAX);
+    if (parsed === null) {
+      return { error: "Invalid limit" };
+    }
+    limit = parsed;
+  }
+  const offset = AnalyticsUtilsParseOffset(query.offset);
+  if (offset === null) {
+    return { error: "Invalid offset" };
+  }
+  return { limit, offset };
+}
 
 export class AnalyticsTracesRoutes {
   //
@@ -63,12 +91,35 @@ export class AnalyticsTracesRoutes {
         return;
       }
 
+      const timeParams = AnalyticsUtilsValidateTimeParams(
+        req.query.from,
+        req.query.to,
+      );
+      if ("error" in timeParams) {
+        return res.status(400).send({ error: timeParams.error });
+      }
+      const isRefresh = req.query.afterTime !== undefined;
+      const hasBefore = req.query.before !== undefined;
+      let afterTime: number | undefined;
+      if (isRefresh) {
+        const parsed = AnalyticsUtilsParseTimeParam(req.query.afterTime);
+        if (typeof parsed !== "number") {
+          return res.status(400).send({ error: "Invalid afterTime" });
+        }
+        afterTime = parsed;
+      }
+      let beforeTime: number | undefined;
+      if (hasBefore) {
+        const parsed = AnalyticsUtilsParseTimeParam(req.query.before);
+        if (typeof parsed !== "number") {
+          return res.status(400).send({ error: "Invalid before" });
+        }
+        beforeTime = parsed;
+      }
       const parsedOffset = AnalyticsUtilsParseOffset(req.query.offset);
       if (parsedOffset === null) {
         return res.status(400).send({ error: "Invalid offset" });
       }
-      const isRefresh = req.query.afterTime !== undefined;
-      const hasBefore = req.query.before !== undefined;
       // Keyset pagination: when `before` is provided, use cursor instead of OFFSET.
       // This avoids the O(n) scan cost of large OFFSET values on big tables.
       const effectiveOffset = isRefresh || hasBefore ? 0 : parsedOffset;
@@ -92,10 +143,10 @@ export class AnalyticsTracesRoutes {
           ` AND ${q("traceId")} = ` + varAt(rootsParams.length + 1);
         rootsParams.push(req.query.traceId);
       } else {
-        if (req.query.from) {
+        if (timeParams.from !== undefined) {
           rootsWhere +=
             ` AND ${q("startTime")} >= ` + varAt(rootsParams.length + 1);
-          rootsParams.push(AnalyticsUtilsGetTimeParam(req.query.from));
+          rootsParams.push(timeParams.from);
         }
         // Composite cursors (startTime, traceId): equal timestamps must not be
         // skipped, so the boundary timestamp alone is not sufficient.
@@ -106,21 +157,17 @@ export class AnalyticsTracesRoutes {
               ` AND (${q("startTime")} > ${varAt(idx)}` +
               ` OR (${q("startTime")} = ${varAt(idx + 1)}` +
               ` AND ${q("traceId")} > ${varAt(idx + 2)}))`;
-            rootsParams.push(
-              AnalyticsUtilsGetTimeParam(req.query.afterTime),
-              AnalyticsUtilsGetTimeParam(req.query.afterTime),
-              req.query.afterTraceId,
-            );
+            rootsParams.push(afterTime, afterTime, req.query.afterTraceId);
           } else {
             rootsWhere +=
               ` AND ${q("startTime")} > ` + varAt(rootsParams.length + 1);
-            rootsParams.push(AnalyticsUtilsGetTimeParam(req.query.afterTime));
+            rootsParams.push(afterTime);
           }
         }
-        if (req.query.to) {
+        if (timeParams.to !== undefined) {
           rootsWhere +=
             ` AND ${q("startTime")} <= ` + varAt(rootsParams.length + 1);
-          rootsParams.push(AnalyticsUtilsGetTimeParam(req.query.to));
+          rootsParams.push(timeParams.to);
         }
         if (hasBefore) {
           if (req.query.beforeTraceId) {
@@ -129,15 +176,11 @@ export class AnalyticsTracesRoutes {
               ` AND (${q("startTime")} < ${varAt(idx)}` +
               ` OR (${q("startTime")} = ${varAt(idx + 1)}` +
               ` AND ${q("traceId")} < ${varAt(idx + 2)}))`;
-            rootsParams.push(
-              AnalyticsUtilsGetTimeParam(req.query.before),
-              AnalyticsUtilsGetTimeParam(req.query.before),
-              req.query.beforeTraceId,
-            );
+            rootsParams.push(beforeTime, beforeTime, req.query.beforeTraceId);
           } else {
             rootsWhere +=
               ` AND ${q("startTime")} < ` + varAt(rootsParams.length + 1);
-            rootsParams.push(AnalyticsUtilsGetTimeParam(req.query.before));
+            rootsParams.push(beforeTime);
           }
         }
       }
@@ -240,6 +283,10 @@ export class AnalyticsTracesRoutes {
       Params: {
         traceId: string;
       };
+      Querystring: {
+        limit?: number;
+        offset?: number;
+      };
     }>("/:traceId/spans", async (req, res) => {
       try {
         await AuthHasScope(req, res, "traces");
@@ -247,21 +294,31 @@ export class AnalyticsTracesRoutes {
         return;
       }
 
+      const detail = parseDetailPaging(req.query);
+      if ("error" in detail) {
+        return res.status(400).send({ error: detail.error });
+      }
       const rawSpans = await DbUtilsNoTelemetryQuerySQL(
         SQL_QUERIES.GET_TRACE_SPANS[DbUtilsGetType()],
-        [req.params.traceId],
+        [req.params.traceId, detail.limit, detail.offset],
       );
       const spans = [];
       rawSpans.forEach((rawSpan) => {
         spans.push(new Span(rawSpan));
       });
 
-      return res.status(200).send({ spans });
+      return res
+        .status(200)
+        .send({ spans, hasMore: rawSpans.length === detail.limit });
     });
 
     fastify.get<{
       Params: {
         traceId: string;
+      };
+      Querystring: {
+        limit?: number;
+        offset?: number;
       };
     }>("/:traceId/logs", async (req, res) => {
       try {
@@ -270,16 +327,22 @@ export class AnalyticsTracesRoutes {
         return;
       }
 
+      const detail = parseDetailPaging(req.query);
+      if ("error" in detail) {
+        return res.status(400).send({ error: detail.error });
+      }
       const rawLogs = await DbUtilsNoTelemetryQuerySQL(
         SQL_QUERIES.GET_TRACE_LOGS[DbUtilsGetType()],
-        [req.params.traceId],
+        [req.params.traceId, detail.limit, detail.offset],
       );
       const logs = [];
       rawLogs.forEach((rawLog) => {
         logs.push(new Log(rawLog));
       });
 
-      return res.status(200).send({ logs });
+      return res
+        .status(200)
+        .send({ logs, hasMore: rawLogs.length === detail.limit });
     });
 
     // Streamed export of the complete filtered trace result set (aggregated
@@ -307,6 +370,13 @@ export class AnalyticsTracesRoutes {
       } catch {
         return;
       }
+      const timeParams = AnalyticsUtilsValidateTimeParams(
+        req.query.from,
+        req.query.to,
+      );
+      if ("error" in timeParams) {
+        return res.status(400).send({ error: timeParams.error });
+      }
       const format = AnalyticsExportParseFormat(req.query.format);
       if (!format) {
         return res.status(400).send({ error: "Invalid format" });
@@ -323,7 +393,7 @@ export class AnalyticsTracesRoutes {
       const varAt = (index: number) =>
         AnalyticsUtilsGetSQLVariable(dbType, index);
       const fromTime =
-        req.query.from || AnalyticsUtilsGetDefaultFromTime24h();
+        timeParams.from ?? AnalyticsUtilsGetDefaultFromTime24h();
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const fetchChunk = async (cursor: any, limit: number) => {
@@ -331,10 +401,10 @@ export class AnalyticsTracesRoutes {
         const params: any[] = [];
         let where = `${q("parentSpanId")} IS NULL`;
         where += ` AND ${q("startTime")} >= ` + varAt(params.length + 1);
-        params.push(AnalyticsUtilsGetTimeParam(fromTime));
-        if (req.query.to) {
+        params.push(fromTime);
+        if (timeParams.to !== undefined) {
           where += ` AND ${q("startTime")} <= ` + varAt(params.length + 1);
-          params.push(AnalyticsUtilsGetTimeParam(req.query.to));
+          params.push(timeParams.to);
         }
         if (cursor) {
           const idx = params.length + 1;
@@ -417,9 +487,11 @@ export class AnalyticsTracesRoutes {
 // SQL
 
 const SQL_QUERIES = {
-  // Two-phase CTE approach: first find root spans matching filters (index-only scan
-  // on idx_traces_rootspan_time), then aggregate only those traces' child spans.
-  // statusCodeVarIdx is the 1-based parameter index for SpanStatusCode.ERROR.
+  // Canonical root per traceId (earliest startTime, tie broken by spanId):
+  // a multi-root trace is listed once with every span counted once.
+  // Two-phase CTE approach: first find canonical root spans matching filters
+  // (index-only scan on idx_traces_root_cover), then aggregate only those
+  // traces' child spans.
   // Page ordering is (root startTime DESC, traceId DESC) — the same key used by
   // the keyset cursors — so equal startTimes cannot skip or duplicate traces.
   GET_TRACES_CTE: (
@@ -429,10 +501,19 @@ const SQL_QUERIES = {
     statusCodeVarIdx: number,
   ) => ({
     postgres: `
-      WITH roots AS (
-        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime"
+      WITH matching_roots AS MATERIALIZED (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId"
         FROM traces
         WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime"
+        FROM (
+          SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime",
+                 ROW_NUMBER() OVER (PARTITION BY "traceId" ORDER BY "startTime" ASC, "spanId" ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
         ORDER BY "startTime" DESC, "traceId" DESC
         LIMIT ${limitVar} OFFSET ${offsetVar}
       )
@@ -449,10 +530,19 @@ const SQL_QUERIES = {
       GROUP BY t."traceId", r."name", r."serviceName", r."serviceVersion", r."startTime"
       ORDER BY r."startTime" DESC, t."traceId" DESC`,
     sqlite: `
-      WITH roots AS (
-        SELECT traceId, name, serviceName, serviceVersion, startTime
+      WITH matching_roots AS MATERIALIZED (
+        SELECT traceId, name, serviceName, serviceVersion, startTime, spanId
         FROM traces
         WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT traceId, name, serviceName, serviceVersion, startTime
+        FROM (
+          SELECT traceId, name, serviceName, serviceVersion, startTime, spanId,
+                 ROW_NUMBER() OVER (PARTITION BY traceId ORDER BY startTime ASC, spanId ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
         ORDER BY startTime DESC, traceId DESC
         LIMIT ${limitVar} OFFSET ${offsetVar}
       )
@@ -470,25 +560,34 @@ const SQL_QUERIES = {
       ORDER BY r.startTime DESC, t.traceId DESC`,
   }),
   GET_TRACE_SPANS: {
-    postgres: `SELECT "traceId", "spanId", "parentSpanId", "name", "serviceName", "serviceVersion", "startTime", "endTime", "statusCode", "rawSpan" FROM traces WHERE "traceId" = $1 ORDER BY "startTime"`,
-    sqlite: `SELECT traceId, spanId, parentSpanId, name, serviceName, serviceVersion, startTime, endTime, statusCode, rawSpan FROM traces WHERE traceId = ? ORDER BY startTime`,
+    postgres: `SELECT "traceId", "spanId", "parentSpanId", "name", "serviceName", "serviceVersion", "startTime", "endTime", "statusCode", "rawSpan" FROM traces WHERE "traceId" = $1 ORDER BY "startTime" ASC, "spanId" ASC LIMIT $2 OFFSET $3`,
+    sqlite: `SELECT traceId, spanId, parentSpanId, name, serviceName, serviceVersion, startTime, endTime, statusCode, rawSpan FROM traces WHERE traceId = ? ORDER BY startTime ASC, spanId ASC LIMIT ? OFFSET ?`,
   },
   GET_TRACE_LOGS: {
-    postgres: `SELECT * FROM logs WHERE "traceId" = $1`,
-    sqlite: `SELECT * FROM logs WHERE traceId = ?`,
+    postgres: `SELECT "time", "severity", "serviceName", "serviceVersion", "traceId", "spanId", "logText", "attributes", "recordId" FROM logs WHERE "traceId" = $1 ORDER BY "time" ASC, "recordId" ASC LIMIT $2 OFFSET $3`,
+    sqlite: `SELECT time, severity, serviceName, serviceVersion, traceId, spanId, logText, attributes, recordId FROM logs WHERE traceId = ? ORDER BY time ASC, recordId ASC LIMIT ? OFFSET ?`,
   },
-  // Same two-phase shape as GET_TRACES_CTE, plus root-span attributes so the
-  // export carries the attribute set of the matched root span.
+  // Same canonical-root two-phase shape as GET_TRACES_CTE, plus root-span
+  // attributes so the export carries the attribute set of the matched root span.
   EXPORT_TRACES: (
     rootsWhere: string,
     limitVar: string,
     statusCodeVar: string,
   ) => ({
     postgres: `
-      WITH roots AS (
-        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "attributes"
+      WITH matching_roots AS MATERIALIZED (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId", "attributes"
         FROM traces
         WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "attributes"
+        FROM (
+          SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId", "attributes",
+                 ROW_NUMBER() OVER (PARTITION BY "traceId" ORDER BY "startTime" ASC, "spanId" ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
         ORDER BY "startTime" DESC, "traceId" DESC
         LIMIT ${limitVar}
       )
@@ -506,10 +605,19 @@ const SQL_QUERIES = {
       GROUP BY t."traceId", r."name", r."serviceName", r."serviceVersion", r."startTime", r."attributes"
       ORDER BY r."startTime" DESC, t."traceId" DESC`,
     sqlite: `
-      WITH roots AS (
-        SELECT traceId, name, serviceName, serviceVersion, startTime, attributes
+      WITH matching_roots AS MATERIALIZED (
+        SELECT traceId, name, serviceName, serviceVersion, startTime, spanId, attributes
         FROM traces
         WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT traceId, name, serviceName, serviceVersion, startTime, attributes
+        FROM (
+          SELECT traceId, name, serviceName, serviceVersion, startTime, spanId, attributes,
+                 ROW_NUMBER() OVER (PARTITION BY traceId ORDER BY startTime ASC, spanId ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
         ORDER BY startTime DESC, traceId DESC
         LIMIT ${limitVar}
       )

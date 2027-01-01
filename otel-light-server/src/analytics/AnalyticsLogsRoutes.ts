@@ -7,8 +7,9 @@ import {
   AnalyticsUtilsGetDefaultFromTime,
   AnalyticsUtilsCompressJson,
   AnalyticsUtilsGetSQLVariable,
-  AnalyticsUtilsGetTimeParam,
   AnalyticsUtilsParseOffset,
+  AnalyticsUtilsParseTimeParam,
+  AnalyticsUtilsValidateTimeParams,
 } from "./AnalyticsUtils";
 import { DbUtilsGetType } from "../utils-std-ts/DbUtils";
 import {
@@ -53,6 +54,31 @@ export class AnalyticsLogsRoutes {
       } catch {
         return;
       }
+      const timeParams = AnalyticsUtilsValidateTimeParams(
+        req.query.from,
+        req.query.to,
+      );
+      if ("error" in timeParams) {
+        return res.status(400).send({ error: timeParams.error });
+      }
+      const isRefresh = req.query.afterTime !== undefined;
+      const hasBefore = req.query.before !== undefined;
+      let afterTime: number | undefined;
+      if (isRefresh) {
+        const parsed = AnalyticsUtilsParseTimeParam(req.query.afterTime);
+        if (typeof parsed !== "number") {
+          return res.status(400).send({ error: "Invalid afterTime" });
+        }
+        afterTime = parsed;
+      }
+      let beforeTime: number | undefined;
+      if (hasBefore) {
+        const parsed = AnalyticsUtilsParseTimeParam(req.query.before);
+        if (typeof parsed !== "number") {
+          return res.status(400).send({ error: "Invalid before" });
+        }
+        beforeTime = parsed;
+      }
       const parsedOffset = AnalyticsUtilsParseOffset(req.query.offset);
       if (parsedOffset === null) {
         return res.status(400).send({ error: "Invalid offset" });
@@ -61,21 +87,19 @@ export class AnalyticsLogsRoutes {
       const sqlParams = [];
       const varAt = (index: number) =>
         AnalyticsUtilsGetSQLVariable(dbType, index);
-      const isRefresh = req.query.afterTime !== undefined;
-      const hasBefore = req.query.before !== undefined;
       // Keyset pagination: when `before` is provided, use cursor instead of OFFSET.
       // This avoids the O(n) scan cost of large OFFSET values on big tables.
       const offset = isRefresh || hasBefore ? 0 : parsedOffset;
 
-      const fromTime = req.query.from || AnalyticsUtilsGetDefaultFromTime();
+      const fromTime = timeParams.from ?? AnalyticsUtilsGetDefaultFromTime();
       let sqlWhere =
         " WHERE time >= " + varAt(sqlParams.length + 1);
-      sqlParams.push(AnalyticsUtilsGetTimeParam(fromTime));
+      sqlParams.push(fromTime);
 
-      if (req.query.to) {
+      if (timeParams.to !== undefined) {
         sqlWhere +=
           " AND time <= " + varAt(sqlParams.length + 1);
-        sqlParams.push(AnalyticsUtilsGetTimeParam(req.query.to));
+        sqlParams.push(timeParams.to);
       }
       // Composite cursors (time, recordId): equal timestamps are common with
       // batched ingestion, so a timestamp-only cursor would skip records.
@@ -85,15 +109,11 @@ export class AnalyticsLogsRoutes {
           sqlWhere +=
             ` AND (time > ${varAt(idx)}` +
             ` OR (time = ${varAt(idx + 1)} AND recordId > ${varAt(idx + 2)}))`;
-          sqlParams.push(
-            AnalyticsUtilsGetTimeParam(req.query.afterTime),
-            AnalyticsUtilsGetTimeParam(req.query.afterTime),
-            req.query.afterRecordId,
-          );
+          sqlParams.push(afterTime, afterTime, req.query.afterRecordId);
         } else {
           sqlWhere +=
             " AND time > " + varAt(sqlParams.length + 1);
-          sqlParams.push(AnalyticsUtilsGetTimeParam(req.query.afterTime));
+          sqlParams.push(afterTime);
         }
       }
       if (hasBefore) {
@@ -102,15 +122,11 @@ export class AnalyticsLogsRoutes {
           sqlWhere +=
             ` AND (time < ${varAt(idx)}` +
             ` OR (time = ${varAt(idx + 1)} AND recordId < ${varAt(idx + 2)}))`;
-          sqlParams.push(
-            AnalyticsUtilsGetTimeParam(req.query.before),
-            AnalyticsUtilsGetTimeParam(req.query.before),
-            req.query.beforeRecordId,
-          );
+          sqlParams.push(beforeTime, beforeTime, req.query.beforeRecordId);
         } else {
           sqlWhere +=
             " AND time < " + varAt(sqlParams.length + 1);
-          sqlParams.push(AnalyticsUtilsGetTimeParam(req.query.before));
+          sqlParams.push(beforeTime);
         }
       }
       const parsedFilters = AnalyticsFiltersParse(req.query);
@@ -181,6 +197,13 @@ export class AnalyticsLogsRoutes {
       } catch {
         return;
       }
+      const timeParams = AnalyticsUtilsValidateTimeParams(
+        req.query.from,
+        req.query.to,
+      );
+      if ("error" in timeParams) {
+        return res.status(400).send({ error: timeParams.error });
+      }
       const format = AnalyticsExportParseFormat(req.query.format);
       if (!format) {
         return res.status(400).send({ error: "Invalid format" });
@@ -193,16 +216,16 @@ export class AnalyticsLogsRoutes {
       const dbType = DbUtilsGetType();
       const varAt = (index: number) =>
         AnalyticsUtilsGetSQLVariable(dbType, index);
-      const fromTime = req.query.from || AnalyticsUtilsGetDefaultFromTime();
+      const fromTime = timeParams.from ?? AnalyticsUtilsGetDefaultFromTime();
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const fetchChunk = async (cursor: any, limit: number) => {
         const params: unknown[] = [];
         let where = " WHERE time >= " + varAt(params.length + 1);
-        params.push(AnalyticsUtilsGetTimeParam(fromTime));
-        if (req.query.to) {
+        params.push(fromTime);
+        if (timeParams.to !== undefined) {
           where += " AND time <= " + varAt(params.length + 1);
-          params.push(AnalyticsUtilsGetTimeParam(req.query.to));
+          params.push(timeParams.to);
         }
         if (cursor) {
           const idx = params.length + 1;

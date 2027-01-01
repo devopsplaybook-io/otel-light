@@ -16,6 +16,7 @@ import {
 } from "../../SignalRollups";
 import { SignalIngestionRegisterJsonProtocol } from "../SignalIngestion";
 import {
+  SignalNormalizationTimeUnixNano,
   SignalNormalizationTruncate,
   SIGNAL_KEYWORDS_MAX_LENGTH,
   SIGNAL_NAME_MAX_LENGTH,
@@ -54,11 +55,14 @@ const BODY_SCHEMA = {
   },
 };
 
-// Prefer the OTLP data point measurement time over the ingestion time so
-// delayed/batched exporters and backfills land in the right time window.
-// The raw value is kept as-is (JSON uint64 strings preserve full precision).
+// Prefer the first valid OTLP data point measurement time over the ingestion
+// time so delayed/batched exporters and backfills land in the right time
+// window. Normalization guarantees a finite positive integer (safe to bind to
+// PostgreSQL BIGINT); when no data point carries a valid time (missing,
+// non-numeric, non-integer, <= 0 or > 9e18) fall back to the ingestion time
+// instead of storing a malformed value that would fail the batch.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function getMetricTimeUnixNano(metric: any, fallback: number): number | string {
+function getMetricTimeUnixNano(metric: any, fallback: number): number {
   const dataPoints =
     metric.gauge?.dataPoints ??
     metric.sum?.dataPoints ??
@@ -67,14 +71,9 @@ function getMetricTimeUnixNano(metric: any, fallback: number): number | string {
     metric.summary?.dataPoints ??
     [];
   for (const dataPoint of dataPoints) {
-    const timeUnixNano = dataPoint?.timeUnixNano;
-    if (
-      timeUnixNano !== undefined &&
-      timeUnixNano !== null &&
-      timeUnixNano !== "" &&
-      Number(timeUnixNano) > 0
-    ) {
-      return timeUnixNano;
+    const parsed = SignalNormalizationTimeUnixNano(dataPoint?.timeUnixNano);
+    if (parsed.kind === "valid") {
+      return parsed.value;
     }
   }
   return fallback;
@@ -128,27 +127,24 @@ export class MetricsRoutes {
                   `${serviceName}:${serviceVersion} ${serviceName} ${serviceVersion} ${metricName}`,
                   SIGNAL_KEYWORDS_MAX_LENGTH,
                 ).toLowerCase();
-                const rawMetricTime = getMetricTimeUnixNano(
-                  metric,
-                  ingestionTime,
-                );
+                const metricTime = getMetricTimeUnixNano(metric, ingestionTime);
                 rollupEntries.push({
                   serviceName,
                   serviceVersion,
-                  time: Number(rawMetricTime),
+                  time: metricTime,
                 });
                 rollupNameEntries.push({
                   serviceName,
                   name: metricName,
                   type: metricType,
-                  time: Number(rawMetricTime),
+                  time: metricTime,
                 });
                 rows.push([
                   metricName,
                   serviceName,
                   serviceVersion,
                   metricType,
-                  rawMetricTime,
+                  metricTime,
                   SignalUtilsCanonicalizeAttributes(
                     resourceMetric.resource?.attributes,
                   ),

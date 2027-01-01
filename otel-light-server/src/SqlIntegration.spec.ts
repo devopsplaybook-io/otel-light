@@ -76,6 +76,7 @@ import { OTelLogger, OTelTracer } from "./OTelContext";
 import { ErrorAlertsEvaluate } from "./alerts/ErrorAlerts";
 import { ErrorAlertsRoutes } from "./alerts/ErrorAlertsRoutes";
 import { AnalyticsLogsRoutes } from "./analytics/AnalyticsLogsRoutes";
+import { AnalyticsMetricsRoutes } from "./analytics/AnalyticsMetricsRoutes";
 import { AnalyticsStatsRoutes } from "./analytics/AnalyticsStatsRoutes";
 import { AnalyticsTracesRoutes } from "./analytics/AnalyticsTracesRoutes";
 import { SettingsRoutes } from "./settings/SettingsRoutes";
@@ -89,6 +90,7 @@ import { AnalyticsStatsInit } from "./analytics/AnalyticsStatsCache";
 import { SignalUtilsInit } from "./v1/SignalUtils";
 import { TracesRoutes } from "./v1/traces/TracesRoutes";
 import { LogsRoutes } from "./v1/logs/LogsRoutes";
+import { MetricsRoutes } from "./v1/metrics/MetricsRoutes";
 import { SignalNormalizationSeverity } from "./SignalNormalization";
 import {
   SignalRollupsGetAllCounts,
@@ -244,8 +246,14 @@ describe("SQL-level integration (sqlite)", () => {
     await fastify.register(new AnalyticsLogsRoutes().getRoutes, {
       prefix: "/api/analytics/logs",
     });
+    await fastify.register(new AnalyticsMetricsRoutes().getRoutes, {
+      prefix: "/api/analytics/metrics",
+    });
     await fastify.register(new AnalyticsStatsRoutes().getRoutes, {
       prefix: "/api/analytics",
+    });
+    await fastify.register(new MetricsRoutes().getRoutes, {
+      prefix: "/v1/metrics",
     });
     await fastify.register(new SettingsRoutes().getRoutes, {
       prefix: "/api/settings",
@@ -3658,6 +3666,738 @@ describe("SQL-level integration (sqlite)", () => {
       expect(secondTop?.p50DurationMs).toBe(firstTop?.p50DurationMs);
       expect(secondTop?.p95DurationMs).toBe(firstTop?.p95DurationMs);
       expect(secondTop?.p99DurationMs).toBe(firstTop?.p99DurationMs);
+    });
+  });
+
+  // =========================================================================
+  // Analytics input validation (M8, real SQLite routes)
+  // =========================================================================
+  describe("Analytics input validation (M8)", () => {
+    const validationService = "validation-svc";
+    const validationTime = Date.now() * 1_000_000;
+
+    beforeAll(async () => {
+      await insertLog(
+        validationService,
+        "1.0",
+        "INFO",
+        validationTime,
+        "valid-log",
+        `${validationService}:1.0 ${validationService} 1.0 valid-log`,
+        "val-rec-1",
+      );
+      await insertTrace(
+        "val-trace",
+        "val-root",
+        null,
+        "val-op",
+        validationTime,
+        validationTime + 1_000_000,
+        0,
+        validationService,
+        "1.0",
+        `${validationService}:1.0 val-op`,
+      );
+      await DbUtilsNoTelemetryBatchInsert(
+        'INTO metrics ("name", "serviceName", "serviceVersion", "type", "time", "attributes", "rawMetric", "keywords")',
+        8,
+        [
+          [
+            "validation-metric",
+            validationService,
+            "1.0",
+            "gauge",
+            validationTime,
+            "[]",
+            JSON.stringify({ name: "validation-metric" }),
+            `${validationService}:1.0 validation-metric`,
+          ],
+        ],
+      );
+    });
+
+    it("rejects invalid from/to on every analytics route without changing the DB", async () => {
+      const urls = [
+        "/api/analytics/logs?from=abc",
+        "/api/analytics/logs/export?from=abc",
+        "/api/analytics/traces?from=abc",
+        "/api/analytics/traces/export?from=abc",
+        "/api/analytics/metrics?from=abc",
+        "/api/analytics/metrics/names?from=abc",
+        "/api/analytics/traces/stats?from=abc",
+        "/api/analytics/traces/summary?to=12x",
+        "/api/analytics/logs/stats?from=abc",
+      ];
+      for (const url of urls) {
+        const res = await fastify.inject({ method: "GET", url });
+        expect(res.statusCode).toBe(400);
+        expect(res.json()).toEqual({ error: "Invalid from/to" });
+      }
+      const repeated = await fastify.inject({
+        method: "GET",
+        url: "/api/analytics/logs?from=1&from=2",
+      });
+      expect(repeated.statusCode).toBe(400);
+      expect(repeated.json()).toEqual({ error: "Invalid from/to" });
+
+      const counts = await query(
+        'SELECT (SELECT COUNT(*) FROM logs WHERE "serviceName" = ?) AS logs, (SELECT COUNT(*) FROM traces WHERE "serviceName" = ?) AS traces, (SELECT COUNT(*) FROM metrics WHERE "serviceName" = ?) AS metrics',
+        [validationService, validationService, validationService],
+      );
+      expect(counts[0]).toEqual({ logs: 1, traces: 1, metrics: 1 });
+    });
+
+    it("rejects invalid cursor and offset parameters", async () => {
+      const cases: [string, string][] = [
+        ["/api/analytics/logs?afterTime=abc", "Invalid afterTime"],
+        ["/api/analytics/logs?before=abc", "Invalid before"],
+        ["/api/analytics/logs?offset=abc", "Invalid offset"],
+        ["/api/analytics/traces?afterTime=abc", "Invalid afterTime"],
+        ["/api/analytics/traces?before=abc", "Invalid before"],
+        ["/api/analytics/traces?offset=-1", "Invalid offset"],
+        ["/api/analytics/metrics?afterTime=abc", "Invalid afterTime"],
+        ["/api/analytics/metrics?beforeTime=abc", "Invalid beforeTime"],
+      ];
+      for (const [url, error] of cases) {
+        const res = await fastify.inject({ method: "GET", url });
+        expect(res.statusCode).toBe(400);
+        expect(res.json()).toEqual({ error });
+      }
+    });
+
+    it("still serves valid numeric from/to values", async () => {
+      const from = validationTime - 1_000_000;
+      const to = validationTime + 1_000_000;
+      const query = `from=${from}&to=${to}&serviceName=${validationService}`;
+
+      const logs = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/logs?${query}`,
+      });
+      expect(logs.statusCode).toBe(200);
+      const logRows = await decodeB64Json(logs.json().logs);
+      expect(logRows.map((row: Loose) => row.recordId)).toContain("val-rec-1");
+
+      const traces = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces?${query}`,
+      });
+      expect(traces.statusCode).toBe(200);
+      const traceRows = await decodeB64Json(traces.json().traces);
+      expect(traceRows.map((row: Loose) => row.traceId)).toContain(
+        "val-trace",
+      );
+
+      const metrics = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/metrics?${query}`,
+      });
+      expect(metrics.statusCode).toBe(200);
+      const metricRows = await decodeB64Json(metrics.json().metrics);
+      expect(metricRows.map((row: Loose) => row.name)).toContain(
+        "validation-metric",
+      );
+
+      const logsStats = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/logs/stats?${query}`,
+      });
+      expect(logsStats.statusCode).toBe(200);
+      expect(logsStats.json().totalCount).toBeGreaterThanOrEqual(1);
+
+      for (const endpoint of ["stats", "summary"]) {
+        const res = await fastify.inject({
+          method: "GET",
+          url: `/api/analytics/traces/${endpoint}?${query}`,
+        });
+        expect(res.statusCode).toBe(200);
+        const groups = await decodeB64Json(res.json().groups);
+        expect(groups.map((group: Loose) => group.name)).toContain("val-op");
+      }
+
+      const names = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/metrics/names?from=${from}&to=${to}`,
+      });
+      expect(names.statusCode).toBe(200);
+
+      const logsExport = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/logs/export?format=jsonl&${query}`,
+      });
+      expect(logsExport.statusCode).toBe(200);
+      expect(logsExport.body).toContain("valid-log");
+
+      const tracesExport = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces/export?format=jsonl&${query}`,
+      });
+      expect(tracesExport.statusCode).toBe(200);
+      expect(tracesExport.body).toContain("val-trace");
+    });
+  });
+
+  // =========================================================================
+  // Analytics detail endpoints: bounded, deterministic pagination (L12)
+  // =========================================================================
+  describe("Analytics detail endpoints (L12)", () => {
+    const detailBase = 1_700_000_000_000_000_000;
+
+    beforeAll(async () => {
+      const spanRows = [];
+      for (let i = 1; i <= 1005; i++) {
+        const suffix = String(i).padStart(4, "0");
+        spanRows.push([
+          "detail-trace",
+          `detail-span-${suffix}`,
+          null,
+          `detail-op-${suffix}`,
+          "detail-svc",
+          "1.0",
+          detailBase + i * 1000,
+          detailBase + i * 1000 + 500,
+          0,
+          "[]",
+          "{}",
+          "",
+        ]);
+      }
+      await DbUtilsNoTelemetryBatchInsert(
+        'INTO traces ("traceId", "spanId", "parentSpanId", "name", "serviceName", "serviceVersion", "startTime", "endTime", "statusCode", "attributes", "rawSpan", "keywords")',
+        12,
+        spanRows,
+      );
+
+      const logRows = [];
+      for (let i = 1; i <= 1005; i++) {
+        const suffix = String(i).padStart(4, "0");
+        logRows.push([
+          "detail-svc",
+          "1.0",
+          "INFO",
+          detailBase + i * 1000,
+          `detail-log-${suffix}`,
+          "[]",
+          "",
+          "detail-trace",
+          `detail-span-${suffix}`,
+          `detail-rec-${suffix}`,
+        ]);
+      }
+      await DbUtilsNoTelemetryBatchInsert(
+        'INTO logs ("serviceName", "serviceVersion", "severity", "time", "logText", "attributes", "keywords", "traceId", "spanId", "recordId")',
+        10,
+        logRows,
+      );
+    });
+
+    it("caps /spans at 1000 rows by default, reports hasMore and paginates in order", async () => {
+      const first = await fastify.inject({
+        method: "GET",
+        url: "/api/analytics/traces/detail-trace/spans",
+      });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().spans).toHaveLength(1000);
+      expect(first.json().hasMore).toBe(true);
+      expect(first.json().spans[0].spanId).toBe("detail-span-0001");
+      expect(first.json().spans[999].spanId).toBe("detail-span-1000");
+
+      const second = await fastify.inject({
+        method: "GET",
+        url: "/api/analytics/traces/detail-trace/spans?offset=1000&limit=1000",
+      });
+      expect(second.statusCode).toBe(200);
+      expect(second.json().spans).toHaveLength(5);
+      expect(second.json().hasMore).toBe(false);
+      expect(second.json().spans[0].spanId).toBe("detail-span-1001");
+      expect(second.json().spans[4].spanId).toBe("detail-span-1005");
+
+      const middle = await fastify.inject({
+        method: "GET",
+        url: "/api/analytics/traces/detail-trace/spans?limit=10&offset=5",
+      });
+      expect(middle.statusCode).toBe(200);
+      expect(middle.json().spans).toHaveLength(10);
+      expect(middle.json().hasMore).toBe(true);
+      expect(middle.json().spans[0].spanId).toBe("detail-span-0006");
+      expect(middle.json().spans[9].spanId).toBe("detail-span-0015");
+    });
+
+    it("caps /logs at 1000 rows by default with deterministic ordering", async () => {
+      const first = await fastify.inject({
+        method: "GET",
+        url: "/api/analytics/traces/detail-trace/logs",
+      });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().logs).toHaveLength(1000);
+      expect(first.json().hasMore).toBe(true);
+      expect(first.json().logs[0].recordId).toBe("detail-rec-0001");
+      expect(first.json().logs[999].recordId).toBe("detail-rec-1000");
+
+      const second = await fastify.inject({
+        method: "GET",
+        url: "/api/analytics/traces/detail-trace/logs?offset=1000&limit=1000",
+      });
+      expect(second.statusCode).toBe(200);
+      expect(second.json().logs).toHaveLength(5);
+      expect(second.json().hasMore).toBe(false);
+      expect(second.json().logs[0].recordId).toBe("detail-rec-1001");
+      expect(second.json().logs[4].recordId).toBe("detail-rec-1005");
+    });
+
+    it("rejects invalid limit/offset on real detail routes", async () => {
+      for (const [qs, error] of [
+        ["limit=abc", "Invalid limit"],
+        ["offset=abc", "Invalid offset"],
+      ]) {
+        const res = await fastify.inject({
+          method: "GET",
+          url: `/api/analytics/traces/detail-trace/logs?${qs}`,
+        });
+        expect(res.statusCode).toBe(400);
+        expect(res.json()).toEqual({ error });
+      }
+    });
+  });
+
+  // =========================================================================
+  // Metrics ingestion time normalization (M9, real SQLite end-to-end)
+  // =========================================================================
+  describe("Metrics ingestion time normalization (M9)", () => {
+    const m9Service = "m9-svc";
+
+    it("stores normalized/fallback times, serves them and includes them in rollups", async () => {
+      const payload = {
+        resourceMetrics: [
+          {
+            resource: {
+              attributes: [
+                { key: "service.name", value: { stringValue: m9Service } },
+                { key: "service.version", value: { stringValue: "1.0" } },
+              ],
+            },
+            scopeMetrics: [
+              {
+                scope: {},
+                metrics: [
+                  {
+                    name: "m9-valid",
+                    gauge: {
+                      dataPoints: [
+                        { timeUnixNano: "1700000000000000000" },
+                      ],
+                    },
+                  },
+                  {
+                    name: "m9-bad",
+                    gauge: { dataPoints: [{ timeUnixNano: "abc" }] },
+                  },
+                  {
+                    name: "m9-huge",
+                    gauge: {
+                      dataPoints: [
+                        { timeUnixNano: "9000000000000000001" },
+                      ],
+                    },
+                  },
+                  {
+                    name: "m9-float",
+                    gauge: { dataPoints: [{ timeUnixNano: "1.5" }] },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      const before = Date.now() * 1_000_000;
+      const res = await fastify.inject({
+        method: "POST",
+        url: "/v1/metrics",
+        payload,
+      });
+      const after = Date.now() * 1_000_000;
+      expect(res.statusCode).toBe(200);
+
+      const rows = await query(
+        'SELECT "name", "time", typeof("time") AS "timeType", "rawMetric" FROM metrics WHERE "serviceName" = ? ORDER BY "name"',
+        [m9Service],
+      );
+      expect(rows.map((row: Loose) => row.name)).toEqual([
+        "m9-bad",
+        "m9-float",
+        "m9-huge",
+        "m9-valid",
+      ]);
+      const storedTimes: Record<string, number> = {};
+      for (const row of rows) {
+        expect(row.timeType).toBe("integer");
+        const value = Number(row.time);
+        expect(Number.isFinite(value)).toBe(true);
+        expect(Number.isInteger(value)).toBe(true);
+        expect(value).toBeGreaterThan(0);
+        expect(value).toBeLessThanOrEqual(9e18);
+        storedTimes[row.name] = value;
+      }
+      expect(storedTimes["m9-valid"]).toBe(1700000000000000000);
+      for (const name of ["m9-bad", "m9-float", "m9-huge"]) {
+        expect(storedTimes[name]).toBeGreaterThanOrEqual(before);
+        expect(storedTimes[name]).toBeLessThanOrEqual(after);
+      }
+      const badRow = rows.find((row: Loose) => row.name === "m9-bad");
+      expect(
+        JSON.parse(badRow.rawMetric).gauge.dataPoints[0].timeUnixNano,
+      ).toBe("abc");
+
+      const analytics = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/metrics?serviceName=${m9Service}&from=0&to=9000000000000000000`,
+      });
+      expect(analytics.statusCode).toBe(200);
+      const metrics = await decodeB64Json(analytics.json().metrics);
+      expect(metrics).toHaveLength(4);
+      for (const metric of metrics) {
+        expect(metric.time).toBe(storedTimes[metric.name]);
+      }
+
+      const counts = await SignalRollupsGetAllCounts();
+      expect(
+        counts.find(
+          (entry) =>
+            entry.signalType === "metrics" &&
+            entry.serviceName === m9Service &&
+            entry.serviceVersion === "1.0",
+        )?.count,
+      ).toBe(4);
+
+      const names = (await SignalRollupsGetMetricNames()).filter(
+        (entry) => entry.serviceName === m9Service,
+      );
+      expect(names).toHaveLength(4);
+      for (const entry of names) {
+        expect(Number.isInteger(entry.firstSeen)).toBe(true);
+        expect(Number.isInteger(entry.lastSeen)).toBe(true);
+        expect(entry.firstSeen).toBeGreaterThan(0);
+        expect(entry.lastSeen).toBeLessThanOrEqual(9e18);
+        expect(entry.firstSeen).toBe(storedTimes[entry.name]);
+        expect(entry.lastSeen).toBe(storedTimes[entry.name]);
+      }
+      expect(
+        names.find((entry) => entry.name === "m9-valid")?.firstSeen,
+      ).toBe(1700000000000000000);
+    });
+  });
+
+  // =========================================================================
+  // Canonical roots for multi-root traces (M14/H2, real SQLite)
+  // =========================================================================
+  describe("Canonical roots for multi-root traces (M14)", () => {
+    const MINUTE_NS = 60_000_000_000;
+    const mrEnd =
+      Math.floor((Date.now() * 1_000_000) / MINUTE_NS) * MINUTE_NS -
+      5 * 3_600_000_000_000;
+    const mrStart = mrEnd - 60 * MINUTE_NS;
+    const sec = (offset: number) => mrStart + offset * 1_000_000_000;
+
+    beforeAll(async () => {
+      await AnalyticsStatsInit(testSpan(), {
+        ANALYTICS_STATS_CACHE_TTL_SECONDS: 0,
+        ANALYTICS_STATS_CACHE_MAX_ENTRIES: 100,
+        ANALYTICS_STATS_SAMPLE_CAP: 20000,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any);
+
+      // mr-1: two roots in different services plus an error child.
+      await insertTrace(
+        "mr-1",
+        "mr-1-root-a",
+        null,
+        "mr-op-early",
+        sec(10),
+        sec(20),
+        0,
+        "mr-svc-a",
+        "1.0",
+      );
+      await insertTrace(
+        "mr-1",
+        "mr-1-root-b",
+        null,
+        "mr-op-late",
+        sec(15),
+        sec(45),
+        2,
+        "mr-svc-b",
+        "2.0",
+      );
+      await insertTrace(
+        "mr-1",
+        "mr-1-child",
+        "mr-1-root-a",
+        "mr-child",
+        sec(16),
+        sec(18),
+        2,
+        "mr-svc-a",
+        "1.0",
+      );
+
+      // mr-2: two roots with identical startTime; smaller spanId wins.
+      await insertTrace(
+        "mr-2",
+        "mr-2-root-b",
+        null,
+        "mr-op-tie-late",
+        sec(30),
+        sec(37),
+        0,
+        "mr-svc-b",
+        "2.0",
+      );
+      await insertTrace(
+        "mr-2",
+        "mr-2-root-a",
+        null,
+        "mr-op-tie-early",
+        sec(30),
+        sec(35),
+        0,
+        "mr-svc-a",
+        "1.0",
+      );
+
+      // mr-3: filters can match only the second root and pick it.
+      await insertTrace(
+        "mr-3",
+        "mr-3-root-a",
+        null,
+        "mr-op-filter-first",
+        sec(40),
+        sec(50),
+        0,
+        "mr-svc-a",
+        "1.0",
+      );
+      await insertTrace(
+        "mr-3",
+        "mr-3-root-b",
+        null,
+        "mr-op-filter-second",
+        sec(45),
+        sec(55),
+        0,
+        "mr-svc-b",
+        "2.0",
+      );
+      await insertTrace(
+        "mr-3",
+        "mr-3-child",
+        "mr-3-root-b",
+        "mr-child",
+        sec(46),
+        sec(48),
+        2,
+        "mr-svc-b",
+        "2.0",
+      );
+    });
+
+    it("lists each multi-root trace once with fields from the canonical root", async () => {
+      const res = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces?from=${mrStart}&to=${mrEnd}&serviceName=mr-svc-a`,
+      });
+      expect(res.statusCode).toBe(200);
+      const traces = await decodeB64Json(res.json().traces);
+      expect(traces.map((trace: Loose) => trace.traceId).sort()).toEqual([
+        "mr-1",
+        "mr-2",
+        "mr-3",
+      ]);
+      const mr1 = traces.find((trace: Loose) => trace.traceId === "mr-1");
+      expect(mr1).toMatchObject({
+        name: "mr-op-early",
+        serviceName: "mr-svc-a",
+        serviceVersion: "1.0",
+        spanCount: 3,
+        nbErrors: 2,
+      });
+      const mr2 = traces.find((trace: Loose) => trace.traceId === "mr-2");
+      expect(mr2).toMatchObject({
+        name: "mr-op-tie-early",
+        serviceName: "mr-svc-a",
+        serviceVersion: "1.0",
+        spanCount: 2,
+        nbErrors: 0,
+      });
+    });
+
+    it("exports each multi-root trace once", async () => {
+      const res = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces/export?format=jsonl&from=${mrStart}&to=${mrEnd}&serviceName=mr-svc-a`,
+      });
+      expect(res.statusCode).toBe(200);
+      const lines = res.body
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(lines.map((line: Loose) => line.traceId).sort()).toEqual([
+        "mr-1",
+        "mr-2",
+        "mr-3",
+      ]);
+      const mr1 = lines.find((line: Loose) => line.traceId === "mr-1");
+      expect(mr1).toMatchObject({
+        name: "mr-op-early",
+        serviceName: "mr-svc-a",
+        spanCount: 3,
+        nbErrors: 2,
+      });
+    });
+
+    it("counts a multi-root trace once in /traces/stats and samples it once", async () => {
+      const res = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces/stats?from=${mrStart}&to=${mrEnd}&serviceName=mr-svc-a`,
+      });
+      expect(res.statusCode).toBe(200);
+      const groups = await decodeB64Json(res.json().groups);
+      expect(groups).toHaveLength(3);
+      const mr1 = groups.find(
+        (group: Loose) => group.name === "mr-op-early",
+      );
+      expect(mr1).toMatchObject({
+        serviceName: "mr-svc-a",
+        serviceVersion: "1.0",
+        traceCount: 1,
+        avgSpanCount: 3,
+        nbErrors: 2,
+        avgDuration: 35_000_000_000,
+        p90: 35_000_000_000,
+        p95: 35_000_000_000,
+      });
+      const mr2 = groups.find(
+        (group: Loose) => group.name === "mr-op-tie-early",
+      );
+      expect(mr2).toMatchObject({
+        traceCount: 1,
+        avgSpanCount: 2,
+        nbErrors: 0,
+        avgDuration: 7_000_000_000,
+      });
+      expect(
+        groups.find((group: Loose) => group.name === "mr-op-late"),
+      ).toBeUndefined();
+      expect(
+        groups.find((group: Loose) => group.name === "mr-op-tie-late"),
+      ).toBeUndefined();
+    });
+
+    it("counts a multi-root trace once in /traces/summary with root-span fields", async () => {
+      const res = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces/summary?from=${mrStart}&to=${mrEnd}&serviceName=mr-svc-a`,
+      });
+      expect(res.statusCode).toBe(200);
+      const groups = await decodeB64Json(res.json().groups);
+      expect(groups).toHaveLength(3);
+      const mr1 = groups.find(
+        (group: Loose) => group.name === "mr-op-early",
+      );
+      expect(mr1).toMatchObject({
+        serviceName: "mr-svc-a",
+        traceCount: 1,
+        nbErrors: 0,
+        avgDuration: 10_000_000_000,
+        p90: 10_000_000_000,
+        p95: 10_000_000_000,
+      });
+      expect(mr1).not.toHaveProperty("avgSpanCount");
+      const mr2 = groups.find(
+        (group: Loose) => group.name === "mr-op-tie-early",
+      );
+      expect(mr2).toMatchObject({
+        traceCount: 1,
+        avgDuration: 5_000_000_000,
+      });
+      expect(
+        groups.find((group: Loose) => group.name === "mr-op-late"),
+      ).toBeUndefined();
+      expect(
+        groups.find((group: Loose) => group.name === "mr-op-tie-late"),
+      ).toBeUndefined();
+    });
+
+    it("picks the matched root when filters match only the second root", async () => {
+      const filterQuery = `from=${mrStart}&to=${mrEnd}&serviceName=mr-svc-b&name=mr-op-filter-second`;
+
+      const list = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces?${filterQuery}`,
+      });
+      expect(list.statusCode).toBe(200);
+      const traces = await decodeB64Json(list.json().traces);
+      expect(traces).toHaveLength(1);
+      expect(traces[0]).toMatchObject({
+        traceId: "mr-3",
+        name: "mr-op-filter-second",
+        serviceName: "mr-svc-b",
+        serviceVersion: "2.0",
+        spanCount: 3,
+        nbErrors: 1,
+      });
+
+      const stats = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces/stats?${filterQuery}`,
+      });
+      expect(stats.statusCode).toBe(200);
+      const statGroups = await decodeB64Json(stats.json().groups);
+      expect(statGroups).toHaveLength(1);
+      expect(statGroups[0]).toMatchObject({
+        name: "mr-op-filter-second",
+        serviceName: "mr-svc-b",
+        serviceVersion: "2.0",
+        traceCount: 1,
+        avgSpanCount: 3,
+        nbErrors: 1,
+        avgDuration: 15_000_000_000,
+        p90: 15_000_000_000,
+        p95: 15_000_000_000,
+      });
+
+      const summary = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces/summary?${filterQuery}`,
+      });
+      expect(summary.statusCode).toBe(200);
+      const summaryGroups = await decodeB64Json(summary.json().groups);
+      expect(summaryGroups).toHaveLength(1);
+      expect(summaryGroups[0]).toMatchObject({
+        name: "mr-op-filter-second",
+        serviceName: "mr-svc-b",
+        traceCount: 1,
+        nbErrors: 0,
+        avgDuration: 10_000_000_000,
+      });
+
+      const exported = await fastify.inject({
+        method: "GET",
+        url: `/api/analytics/traces/export?format=jsonl&${filterQuery}`,
+      });
+      expect(exported.statusCode).toBe(200);
+      const exportLines = exported.body
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(exportLines).toHaveLength(1);
+      expect(exportLines[0]).toMatchObject({
+        traceId: "mr-3",
+        name: "mr-op-filter-second",
+        serviceName: "mr-svc-b",
+      });
     });
   });
 });

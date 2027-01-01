@@ -202,7 +202,9 @@ describe("Streamed analytics export routes", () => {
     expect(lines[1]).toContain(",120,checkout,1.2,GET /pay,4,1,");
 
     const [sql, params] = (DbUtilsNoTelemetryQuerySQL as jest.Mock).mock.calls[0];
-    expect(sql).toContain("WITH roots AS");
+    expect(sql).toContain("WITH matching_roots AS MATERIALIZED");
+    expect(sql).toContain("ROW_NUMBER() OVER (PARTITION BY traceId");
+    expect(sql).toContain("rn = 1");
     expect(sql).toContain("statusCode = ?");
     expect(sql).toContain("MAX(d.endTime) - MIN(d.startTime)");
     expect(params).toEqual(
@@ -238,5 +240,52 @@ describe("Streamed analytics export routes", () => {
       >[0],
       {} as Parameters<typeof AnalyticsExportInit>[1],
     );
+  });
+
+  it.each([
+    ["/api/analytics/logs/export", "logs"],
+    ["/api/analytics/traces/export", "traces"],
+  ])("rejects invalid from/to on %s before streaming", async (url, scope) => {
+    allowScope(scope);
+    for (const qs of ["from=abc", "to=12x", "from=Infinity", "from=1&from=2"]) {
+      const res = await fastify.inject({
+        method: "GET",
+        url: `${url}?${qs}`,
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: "Invalid from/to" });
+      expect(res.headers["x-export-format"]).toBeUndefined();
+    }
+    expect(DbUtilsNoTelemetryQuerySQL).not.toHaveBeenCalled();
+  });
+
+  it("coerces valid numeric string from/to to numbers on logs export", async () => {
+    allowScope("logs");
+    const res = await fastify.inject({
+      method: "GET",
+      url: "/api/analytics/logs/export?format=jsonl&from=1000&to=2000",
+    });
+    expect(res.statusCode).toBe(200);
+    const [, params]: [string, unknown[]] = (
+      DbUtilsNoTelemetryQuerySQL as jest.Mock
+    ).mock.calls[0];
+    expect(params.slice(0, 2)).toEqual([1000, 2000]);
+    expect(typeof params[0]).toBe("number");
+    expect(typeof params[1]).toBe("number");
+  });
+
+  it("coerces valid numeric string from/to to numbers on traces export", async () => {
+    allowScope("traces");
+    const res = await fastify.inject({
+      method: "GET",
+      url: "/api/analytics/traces/export?format=jsonl&from=1000&to=2000",
+    });
+    expect(res.statusCode).toBe(200);
+    const [, params]: [string, unknown[]] = (
+      DbUtilsNoTelemetryQuerySQL as jest.Mock
+    ).mock.calls[0];
+    expect(params.slice(0, 2)).toEqual([1000, 2000]);
+    expect(typeof params[0]).toBe("number");
+    expect(typeof params[1]).toBe("number");
   });
 });

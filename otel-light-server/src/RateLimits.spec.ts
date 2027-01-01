@@ -8,8 +8,6 @@ import {
 const SETTINGS: RateLimitsSettings = {
   INGESTION_RATE_LIMIT_MAX: 3000,
   INGESTION_RATE_LIMIT_WINDOW_SECONDS: 60,
-  LOGIN_RATE_LIMIT_MAX: 10,
-  LOGIN_RATE_LIMIT_WINDOW_SECONDS: 60,
 };
 
 describe("RateLimitsRouteConfig", () => {
@@ -55,56 +53,9 @@ describe("RateLimitsRouteConfig", () => {
     ).toBeNull();
   });
 
-  it("uses the login budget for POST /api/users/session", () => {
-    const config = RateLimitsRouteConfig(
-      "POST",
-      "/api/users/session",
-      SETTINGS,
-    );
-    expect(config?.max).toBe(10);
-    expect(config?.timeWindow).toBe(60_000);
-  });
-
-  it("builds a per-IP + per-username login key", () => {
-    const config = RateLimitsRouteConfig(
-      "POST",
-      "/api/users/session",
-      SETTINGS,
-    );
-    const key = config?.keyGenerator({
-      ip: "203.0.113.5",
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any);
-    expect(key).toBe("203.0.113.5:");
-  });
-
-  it("lowercases, trims and caps the username in the login key", () => {
-    const config = RateLimitsRouteConfig(
-      "POST",
-      "/api/users/session",
-      SETTINGS,
-    );
-    const key = config?.keyGenerator({
-      ip: "10.0.0.1",
-      body: { name: `  ${"A".repeat(300)}  ` },
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any);
-    expect(key).toBe(`10.0.0.1:${"a".repeat(255)}`);
-
-    const mixed = config?.keyGenerator({
-      ip: "10.0.0.1",
-      body: { name: "  Alice  " },
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any);
-    expect(mixed).toBe("10.0.0.1:alice");
-  });
-
-  it("disables the login limit when max is 0", () => {
+  it("leaves POST /api/users/session to common-utils UsersRoutes", () => {
     expect(
-      RateLimitsRouteConfig("POST", "/api/users/session", {
-        ...SETTINGS,
-        LOGIN_RATE_LIMIT_MAX: 0,
-      }),
+      RateLimitsRouteConfig("POST", "/api/users/session", SETTINGS),
     ).toBeNull();
   });
 });
@@ -151,24 +102,36 @@ describe("RateLimitsInit", () => {
     await fastify.close();
   });
 
-  it("keeps login buckets separate per username from the same IP", async () => {
+  it("does not apply the ingestion budget to /api/users/session", async () => {
     const fastify = await buildServer({
       ...SETTINGS,
-      LOGIN_RATE_LIMIT_MAX: 2,
+      INGESTION_RATE_LIMIT_MAX: 1,
     });
 
-    const login = (name: string) =>
-      fastify.inject({
-        method: "POST",
-        url: "/api/users/session",
-        payload: { name },
-      });
-
-    expect((await login("alice")).statusCode).toBe(200);
-    expect((await login("alice")).statusCode).toBe(200);
-    expect((await login("alice")).statusCode).toBe(429);
-    // A different user from the same IP still has its own bucket.
-    expect((await login("bob")).statusCode).toBe(200);
+    expect(
+      (
+        await fastify.inject({
+          method: "POST",
+          url: "/api/users/session",
+          payload: { name: "alice" },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await fastify.inject({
+          method: "POST",
+          url: "/api/users/session",
+          payload: { name: "bob" },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (await fastify.inject({ method: "POST", url: "/v1/logs" })).statusCode,
+    ).toBe(200);
+    expect(
+      (await fastify.inject({ method: "POST", url: "/v1/logs" })).statusCode,
+    ).toBe(429);
 
     await fastify.close();
   });
@@ -191,7 +154,6 @@ describe("RateLimitsInit", () => {
     const fastify = await buildServer({
       ...SETTINGS,
       INGESTION_RATE_LIMIT_MAX: 0,
-      LOGIN_RATE_LIMIT_MAX: 0,
     });
 
     for (let i = 0; i < 3; i++) {

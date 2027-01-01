@@ -402,88 +402,192 @@ describe("MetricsRoutes POST /v1/metrics", () => {
     expect(rows[0][3]).toBe(expectedType);
   });
 
-  // --- Metric time (M3) ---
+  // --- Metric time (M3/M9) ---
+  const INGESTION_MS = 1_900_000_000_000;
+  const INGESTION_NS = INGESTION_MS * 1_000_000;
+
+  const ingestMetric = async (metricPayload: Record<string, unknown>) => {
+    const res = await fastify.inject({
+      method: "POST",
+      url: "/v1/metrics",
+      payload: buildBody([mockMetric(metricPayload)]),
+    });
+    expect(res.statusCode).toBe(200);
+    const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
+    const [signalType, signalEntries] = (
+      SignalRollupsRecordSignalInsert as jest.Mock
+    ).mock.calls[0];
+    const nameEntries = (SignalRollupsRecordMetricNamesInsert as jest.Mock).mock
+      .calls[0][0];
+    const rowTime = rows[0][4];
+    // Every stored/rollup time must be a finite positive integer safe for a
+    // PostgreSQL BIGINT bind.
+    for (const value of [
+      rowTime,
+      signalEntries[0].time,
+      nameEntries[0].time,
+    ]) {
+      expect(typeof value).toBe("number");
+      expect(Number.isInteger(value)).toBe(true);
+      expect(value).toBeGreaterThan(0);
+      expect(value).toBeLessThanOrEqual(9e18);
+    }
+    expect(signalType).toBe("metrics");
+    expect(signalEntries[0].time).toBe(rowTime);
+    expect(nameEntries[0].time).toBe(rowTime);
+    return rowTime as number;
+  };
+
+  beforeEach(() => {
+    jest.spyOn(Date, "now").mockReturnValue(INGESTION_MS);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it("uses the data point timeUnixNano when present", async () => {
-    await fastify.inject({
-      method: "POST",
-      url: "/v1/metrics",
-      payload: buildBody([
-        mockMetric({
-          gauge: { dataPoints: [{ timeUnixNano: 1700000000000000 }] },
-        }),
-      ]),
-    });
-
-    const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
-    // time is at index 4
-    expect(rows[0][4]).toBe(1700000000000000);
+    expect(
+      await ingestMetric({
+        gauge: { dataPoints: [{ timeUnixNano: 1700000000000000 }] },
+      }),
+    ).toBe(1700000000000000);
   });
 
-  it("prefers the first data point with a usable timeUnixNano", async () => {
-    await fastify.inject({
-      method: "POST",
-      url: "/v1/metrics",
-      payload: buildBody([
-        mockMetric({
-          sum: {
-            dataPoints: [{}, { timeUnixNano: 1700000000000001 }],
-          },
-        }),
-      ]),
+  it("coerces a valid numeric string timeUnixNano to a number", async () => {
+    const time = await ingestMetric({
+      histogram: { dataPoints: [{ timeUnixNano: "1758297000000000001" }] },
     });
-
-    const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
-    expect(rows[0][4]).toBe(1700000000000001);
+    expect(time).toBe(Number("1758297000000000001"));
+    expect(typeof time).toBe("number");
   });
 
-  it("keeps a raw string timeUnixNano to preserve full precision", async () => {
-    await fastify.inject({
-      method: "POST",
-      url: "/v1/metrics",
-      payload: buildBody([
-        mockMetric({
-          histogram: { dataPoints: [{ timeUnixNano: "1758297000000000001" }] },
-        }),
-      ]),
+  it("prefers the first data point with a valid timeUnixNano", async () => {
+    const time = await ingestMetric({
+      sum: {
+        dataPoints: [
+          { timeUnixNano: "not-a-time" },
+          { timeUnixNano: 1700000000000001 },
+        ],
+      },
     });
-
-    const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
-    expect(rows[0][4]).toBe("1758297000000000001");
+    expect(time).toBe(1700000000000001);
   });
 
-  it("falls back to ingestion time when data point times are missing or invalid", async () => {
-    const before = Date.now() * 1_000_000;
-
-    await fastify.inject({
-      method: "POST",
-      url: "/v1/metrics",
-      payload: buildBody([
-        mockMetric({
-          gauge: { dataPoints: [{ timeUnixNano: 0 }, { timeUnixNano: "x" }] },
-        }),
-      ]),
+  it.each([
+    ["abc", "abc"],
+    ["empty string", ""],
+    ["NaN string", "NaN"],
+    ["Infinity string", "Infinity"],
+    ["negative", -1],
+    ["zero", 0],
+    ["float string", "1.5"],
+    ["float number", 1700000000000000.5],
+    ["above max", "9000000000000000001"],
+    ["null", null],
+    ["object", {}],
+    ["array", [1700000000000000]],
+  ])("falls back to ingestion time for malformed timeUnixNano (%s)", async (_label, value) => {
+    const time = await ingestMetric({
+      gauge: { dataPoints: [{ timeUnixNano: value }] },
     });
-
-    const after = Date.now() * 1_000_000;
-    const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
-    const rowTime = rows[0][4] as number;
-    expect(rowTime).toBeGreaterThanOrEqual(before);
-    expect(rowTime).toBeLessThanOrEqual(after);
+    expect(time).toBe(INGESTION_NS);
   });
 
   it("falls back to ingestion time when no data points are present", async () => {
-    const before = Date.now() * 1_000_000;
+    expect(await ingestMetric({})).toBe(INGESTION_NS);
+  });
 
+  it.each([
+    ["gauge", { gauge: { dataPoints: [{ timeUnixNano: "1700000000000002" }] } }],
+    ["sum", { sum: { dataPoints: [{ timeUnixNano: "1700000000000002" }] } }],
+    [
+      "histogram",
+      { histogram: { dataPoints: [{ timeUnixNano: "1700000000000002" }] } },
+    ],
+    [
+      "exponentialHistogram",
+      {
+        exponentialHistogram: {
+          dataPoints: [{ timeUnixNano: "1700000000000002" }],
+        },
+      },
+    ],
+    [
+      "summary",
+      { summary: { dataPoints: [{ timeUnixNano: "1700000000000002" }] } },
+    ],
+  ])("normalizes timeUnixNano for %s metrics", async (_type, payload) => {
+    expect(await ingestMetric(payload)).toBe(1700000000000002);
+  });
+
+  it("keeps the original rawMetric payload untouched", async () => {
+    const raw = {
+      gauge: { dataPoints: [{ timeUnixNano: "abc" }] },
+    };
     await fastify.inject({
       method: "POST",
       url: "/v1/metrics",
-      payload: buildBody(),
+      payload: buildBody([mockMetric(raw)]),
     });
-
-    const after = Date.now() * 1_000_000;
     const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
-    const rowTime = rows[0][4] as number;
-    expect(rowTime).toBeGreaterThanOrEqual(before);
-    expect(rowTime).toBeLessThanOrEqual(after);
+    expect(JSON.parse(rows[0][6]).gauge.dataPoints[0].timeUnixNano).toBe("abc");
+  });
+
+  it("keeps every batch- and rollup-bound time a safe BIGINT integer for mixed metrics", async () => {
+    const res = await fastify.inject({
+      method: "POST",
+      url: "/v1/metrics",
+      payload: buildBody([
+        mockMetric({
+          name: "valid",
+          gauge: { dataPoints: [{ timeUnixNano: "1700000000000000000" }] },
+        }),
+        mockMetric({
+          name: "malformed",
+          gauge: { dataPoints: [{ timeUnixNano: "abc" }] },
+        }),
+        mockMetric({
+          name: "above-max",
+          gauge: { dataPoints: [{ timeUnixNano: "9000000000000000001" }] },
+        }),
+        mockMetric({
+          name: "float",
+          sum: { dataPoints: [{ timeUnixNano: "1.5" }] },
+        }),
+      ]),
+    });
+    expect(res.statusCode).toBe(200);
+
+    const rows = (DbUtilsNoTelemetryBatchInsert as jest.Mock).mock.calls[0][2];
+    const signalEntries = (
+      SignalRollupsRecordSignalInsert as jest.Mock
+    ).mock.calls[0][1];
+    const nameEntries = (SignalRollupsRecordMetricNamesInsert as jest.Mock).mock
+      .calls[0][0];
+    expect(rows).toHaveLength(4);
+    expect(signalEntries).toHaveLength(4);
+    expect(nameEntries).toHaveLength(4);
+
+    const times = [
+      ...rows.map((row: unknown[]) => row[4]),
+      ...signalEntries.map((entry: { time: number }) => entry.time),
+      ...nameEntries.map((entry: { time: number }) => entry.time),
+    ];
+    for (const value of times) {
+      expect(typeof value).toBe("number");
+      expect(Number.isFinite(value)).toBe(true);
+      expect(Number.isInteger(value)).toBe(true);
+      expect(value).toBeGreaterThan(0);
+      expect(value).toBeLessThanOrEqual(9e18);
+    }
+    expect(rows[0][4]).toBe(Number("1700000000000000000"));
+    expect(signalEntries[0].time).toBe(rows[0][4]);
+    expect(nameEntries[0].time).toBe(rows[0][4]);
+    for (const index of [1, 2, 3]) {
+      expect(rows[index][4]).toBe(INGESTION_NS);
+      expect(signalEntries[index].time).toBe(INGESTION_NS);
+      expect(nameEntries[index].time).toBe(INGESTION_NS);
+    }
   });
 });

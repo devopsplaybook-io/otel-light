@@ -91,8 +91,6 @@ async function boot(options: {
   await RateLimitsInit(app, {
     INGESTION_RATE_LIMIT_MAX: 0,
     INGESTION_RATE_LIMIT_WINDOW_SECONDS: 60,
-    LOGIN_RATE_LIMIT_MAX: 0,
-    LOGIN_RATE_LIMIT_WINDOW_SECONDS: 60,
   });
   await app.register(new UsersRoutes().getRoutes, { prefix: "/api/users" });
   await app.ready();

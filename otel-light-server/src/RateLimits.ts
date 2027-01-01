@@ -4,8 +4,6 @@ import fastifyRateLimit from "@fastify/rate-limit";
 export interface RateLimitsSettings {
   INGESTION_RATE_LIMIT_MAX: number;
   INGESTION_RATE_LIMIT_WINDOW_SECONDS: number;
-  LOGIN_RATE_LIMIT_MAX: number;
-  LOGIN_RATE_LIMIT_WINDOW_SECONDS: number;
 }
 
 export interface RateLimitRouteConfigValue {
@@ -15,13 +13,15 @@ export interface RateLimitRouteConfigValue {
 }
 
 const INGESTION_PATHS = new Set(["/v1/traces", "/v1/metrics", "/v1/logs"]);
-const LOGIN_PATH = "/api/users/session";
 
 function RateLimitsNormalizePath(url: string): string {
   const path = url.split("?")[0];
   return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
 }
 
+// Login rate limiting is owned by common-utils UsersRoutes (config
+// AUTH_RATE_LIMIT_LOGIN_MAX / AUTH_RATE_LIMIT_LOGIN_IP_MAX /
+// AUTH_RATE_LIMIT_WINDOW_SECONDS); this host config only limits ingestion.
 export function RateLimitsRouteConfig(
   method: string | string[] | undefined,
   url: string,
@@ -44,26 +44,6 @@ export function RateLimitsRouteConfig(
       max: settings.INGESTION_RATE_LIMIT_MAX,
       timeWindow: settings.INGESTION_RATE_LIMIT_WINDOW_SECONDS * 1000,
       keyGenerator: (req) => req.ip,
-    };
-  }
-
-  if (path === LOGIN_PATH) {
-    if (settings.LOGIN_RATE_LIMIT_MAX <= 0) {
-      return null;
-    }
-    return {
-      max: settings.LOGIN_RATE_LIMIT_MAX,
-      timeWindow: settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS * 1000,
-      // Per IP + username: a single account cannot be hammered from one
-      // client, while users behind the same IP do not share a bucket.
-      keyGenerator: (req) => {
-        const body = req.body as { name?: unknown } | undefined;
-        const userName = String(body?.name ?? "")
-          .trim()
-          .toLowerCase()
-          .slice(0, 255);
-        return `${req.ip}:${userName}`;
-      },
     };
   }
 

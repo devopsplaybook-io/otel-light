@@ -69,6 +69,9 @@ export interface MetricNameDelta {
 }
 
 const INSERT_CHUNK_ROWS = 200;
+// 4 bind params per row -> 800 params per statement, well below SQLite's and
+// PostgreSQL's bind limits.
+const DELETE_CHUNK_ROWS = 200;
 
 // True once the rollups reflect the raw tables (initial recount or a healthy
 // pre-existing rollup set). Consumers must not treat an empty read as "no
@@ -232,6 +235,50 @@ export async function SignalRollupsRecordMetricNamesInsert(
 
 // ── Maintenance delete updates ────────────────────────────────────────────────
 
+// A batch UPDATE ... FROM (VALUES ...) matches a target row against at most
+// one source row, so duplicate keys in the input must be summed first to keep
+// the same result as the previous one-statement-per-group loop.
+function aggregateServiceCountsDeltas(
+  groups: SignalServiceCountsDelta[],
+): SignalServiceCountsDelta[] {
+  const map = new Map<string, SignalServiceCountsDelta>();
+  for (const group of groups) {
+    const key = `${group.serviceName}\u0000${group.serviceVersion}`;
+    const existing = map.get(key);
+    if (existing) {
+      existing.count += group.count;
+    } else {
+      map.set(key, {
+        serviceName: group.serviceName,
+        serviceVersion: group.serviceVersion,
+        count: group.count,
+      });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function aggregateMetricNamesDeltas(
+  groups: MetricNameDelta[],
+): MetricNameDelta[] {
+  const map = new Map<string, MetricNameDelta>();
+  for (const group of groups) {
+    const key = `${group.serviceName}\u0000${group.name}\u0000${group.type}`;
+    const existing = map.get(key);
+    if (existing) {
+      existing.count += group.count;
+    } else {
+      map.set(key, {
+        serviceName: group.serviceName,
+        name: group.name,
+        type: group.type,
+        count: group.count,
+      });
+    }
+  }
+  return Array.from(map.values());
+}
+
 export async function SignalRollupsRecordSignalDeletion(
   signalType: SignalType,
   groups: SignalServiceCountsDelta[],
@@ -240,13 +287,18 @@ export async function SignalRollupsRecordSignalDeletion(
     return;
   }
   const dbType = DbUtilsGetType();
-  for (const group of groups) {
-    await DbUtilsNoTelemetryExecSQL(SQL.DECREMENT_SERVICE_COUNTS[dbType], [
-      group.count,
-      signalType,
-      group.serviceName,
-      group.serviceVersion,
-    ]);
+  const deltas = aggregateServiceCountsDeltas(groups);
+  for (let i = 0; i < deltas.length; i += DELETE_CHUNK_ROWS) {
+    const chunk = deltas.slice(i, i + DELETE_CHUNK_ROWS);
+    await DbUtilsNoTelemetryExecSQL(
+      SQL.DECREMENT_SERVICE_COUNTS[dbType](chunk.length),
+      chunk.flatMap((group) => [
+        group.count,
+        signalType,
+        group.serviceName,
+        group.serviceVersion,
+      ]),
+    );
   }
   await DbUtilsNoTelemetryExecSQL(SQL.DELETE_EMPTY_SERVICE_COUNTS[dbType], []);
 }
@@ -258,13 +310,18 @@ export async function SignalRollupsRecordMetricNameDeletion(
     return;
   }
   const dbType = DbUtilsGetType();
-  for (const group of groups) {
-    await DbUtilsNoTelemetryExecSQL(SQL.DECREMENT_METRIC_NAMES[dbType], [
-      group.count,
-      group.serviceName,
-      group.name,
-      group.type,
-    ]);
+  const deltas = aggregateMetricNamesDeltas(groups);
+  for (let i = 0; i < deltas.length; i += DELETE_CHUNK_ROWS) {
+    const chunk = deltas.slice(i, i + DELETE_CHUNK_ROWS);
+    await DbUtilsNoTelemetryExecSQL(
+      SQL.DECREMENT_METRIC_NAMES[dbType](chunk.length),
+      chunk.flatMap((group) => [
+        group.count,
+        group.serviceName,
+        group.name,
+        group.type,
+      ]),
+    );
   }
   await DbUtilsNoTelemetryExecSQL(SQL.DELETE_EMPTY_METRIC_NAMES[dbType], []);
 }
@@ -691,20 +748,62 @@ const SQL = {
   INSERT_METRIC_NAMES_COLS:
     'INTO signal_metric_names ("serviceName", "name", "type", "count", "firstSeen", "lastSeen")',
   DECREMENT_SERVICE_COUNTS: {
-    postgres:
-      'UPDATE signal_service_counts SET "count" = "count" - $1 WHERE "signalType" = $2 AND "serviceName" = $3 AND "serviceVersion" = $4',
-    sqlite:
-      "UPDATE signal_service_counts SET count = count - ? WHERE signalType = ? AND serviceName = ? AND serviceVersion = ?",
+    postgres: (numRows: number) => {
+      const values = Array.from({ length: numRows }, (_, index) => {
+        const base = index * 4;
+        return `($${base + 1}::bigint, $${base + 2}::text, $${base + 3}::text, $${base + 4}::text)`;
+      }).join(", ");
+      return (
+        `UPDATE signal_service_counts AS s SET "count" = s."count" - d."count" ` +
+        `FROM (VALUES ${values}) AS d("count", "signalType", "serviceName", "serviceVersion") ` +
+        `WHERE s."signalType" = d."signalType" AND s."serviceName" = d."serviceName" AND s."serviceVersion" = d."serviceVersion"`
+      );
+    },
+    sqlite: (numRows: number) => {
+      const values = Array.from(
+        { length: numRows },
+        () => "(?, ?, ?, ?)",
+      ).join(", ");
+      return (
+        `WITH deltas(count, signalType, serviceName, serviceVersion) AS (VALUES ${values}) ` +
+        `UPDATE signal_service_counts SET count = signal_service_counts.count - d.count ` +
+        `FROM deltas d ` +
+        `WHERE signal_service_counts.signalType = d.signalType ` +
+        `AND signal_service_counts.serviceName = d.serviceName ` +
+        `AND signal_service_counts.serviceVersion = d.serviceVersion`
+      );
+    },
   },
   DELETE_EMPTY_SERVICE_COUNTS: {
     postgres: 'DELETE FROM signal_service_counts WHERE "count" <= 0',
     sqlite: "DELETE FROM signal_service_counts WHERE count <= 0",
   },
   DECREMENT_METRIC_NAMES: {
-    postgres:
-      'UPDATE signal_metric_names SET "count" = "count" - $1 WHERE "serviceName" = $2 AND "name" = $3 AND "type" = $4',
-    sqlite:
-      "UPDATE signal_metric_names SET count = count - ? WHERE serviceName = ? AND name = ? AND type = ?",
+    postgres: (numRows: number) => {
+      const values = Array.from({ length: numRows }, (_, index) => {
+        const base = index * 4;
+        return `($${base + 1}::bigint, $${base + 2}::text, $${base + 3}::text, $${base + 4}::text)`;
+      }).join(", ");
+      return (
+        `UPDATE signal_metric_names AS m SET "count" = m."count" - d."count" ` +
+        `FROM (VALUES ${values}) AS d("count", "serviceName", "name", "type") ` +
+        `WHERE m."serviceName" = d."serviceName" AND m."name" = d."name" AND m."type" = d."type"`
+      );
+    },
+    sqlite: (numRows: number) => {
+      const values = Array.from(
+        { length: numRows },
+        () => "(?, ?, ?, ?)",
+      ).join(", ");
+      return (
+        `WITH deltas(count, serviceName, name, type) AS (VALUES ${values}) ` +
+        `UPDATE signal_metric_names SET count = signal_metric_names.count - d.count ` +
+        `FROM deltas d ` +
+        `WHERE signal_metric_names.serviceName = d.serviceName ` +
+        `AND signal_metric_names.name = d.name ` +
+        `AND signal_metric_names.type = d.type`
+      );
+    },
   },
   DELETE_EMPTY_METRIC_NAMES: {
     postgres: 'DELETE FROM signal_metric_names WHERE "count" <= 0',

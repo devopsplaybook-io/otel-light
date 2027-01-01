@@ -9,15 +9,17 @@ jest.mock("../OTelContext", () => ({
 }));
 
 import {
+  AnalyticsRequestAbortWatcher,
   AnalyticsUtilsEscapeLike,
   AnalyticsUtilsGetDefaultFromTime,
   AnalyticsUtilsGetSQLVariable,
-  AnalyticsUtilsGetTimeParam,
   AnalyticsUtilsCompressJson,
   AnalyticsUtilsInit,
   AnalyticsUtilsParseOffset,
   AnalyticsUtilsParsePositiveInt,
+  AnalyticsUtilsParseTimeParam,
   AnalyticsUtilsResultLimitMetrics,
+  AnalyticsUtilsValidateTimeParams,
 } from "./AnalyticsUtils";
 
 const fakeSpan = { end: jest.fn() } as never;
@@ -50,27 +52,114 @@ describe("AnalyticsUtilsGetSQLVariable", () => {
   });
 });
 
-describe("AnalyticsUtilsGetTimeParam", () => {
-  it("should coerce query-string timestamps to numbers", () => {
-    expect(AnalyticsUtilsGetTimeParam("1750000000000000000")).toBe(
+describe("AnalyticsUtilsParseTimeParam", () => {
+  it("coerces query-string timestamps to numbers", () => {
+    expect(AnalyticsUtilsParseTimeParam("1750000000000000000")).toBe(
       1750000000000000000,
     );
-    expect(AnalyticsUtilsGetTimeParam("0")).toBe(0);
+    expect(AnalyticsUtilsParseTimeParam("0")).toBe(0);
+    expect(AnalyticsUtilsParseTimeParam(" 42 ")).toBe(42);
+    expect(AnalyticsUtilsParseTimeParam(123)).toBe(123);
   });
 
-  it("should round nanosecond digits to the double the DB stored", () => {
+  it("preserves the stored double for round-tripped nanosecond strings", () => {
     // "1790946325746000000" is the shortest round-trip form of a double whose
     // exact value is 1790946325745999872; binding the raw text would compare
     // against the former. Coercion restores the stored value.
-    expect(AnalyticsUtilsGetTimeParam("1790946325746000000")).toBe(
+    expect(AnalyticsUtilsParseTimeParam("1790946325746000000")).toBe(
       Number("1790946325746000000"),
     );
   });
 
-  it("should pass through numbers, undefined and non-numeric values", () => {
-    expect(AnalyticsUtilsGetTimeParam(123)).toBe(123);
-    expect(AnalyticsUtilsGetTimeParam(undefined)).toBeUndefined();
-    expect(AnalyticsUtilsGetTimeParam("abc")).toBe("abc");
+  it("treats absent or blank values as undefined", () => {
+    expect(AnalyticsUtilsParseTimeParam(undefined)).toBeUndefined();
+    expect(AnalyticsUtilsParseTimeParam(null)).toBeUndefined();
+    expect(AnalyticsUtilsParseTimeParam("")).toBeUndefined();
+    expect(AnalyticsUtilsParseTimeParam("   ")).toBeUndefined();
+  });
+
+  it("rejects non-numeric, non-finite and structured values", () => {
+    expect(AnalyticsUtilsParseTimeParam("abc")).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam("12x")).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam("NaN")).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam("Infinity")).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam("1e309")).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam(Number.NaN)).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam(["1", "2"])).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam({})).toBeNull();
+    expect(AnalyticsUtilsParseTimeParam(true)).toBeNull();
+  });
+});
+
+describe("AnalyticsUtilsValidateTimeParams", () => {
+  it("accepts valid numeric strings and absent values", () => {
+    expect(AnalyticsUtilsValidateTimeParams("100", "200")).toEqual({
+      from: 100,
+      to: 200,
+    });
+    expect(AnalyticsUtilsValidateTimeParams(undefined, "")).toEqual({
+      from: undefined,
+      to: undefined,
+    });
+    expect(AnalyticsUtilsValidateTimeParams("100", undefined)).toEqual({
+      from: 100,
+      to: undefined,
+    });
+  });
+
+  it("returns Invalid from/to when either side is invalid", () => {
+    expect(AnalyticsUtilsValidateTimeParams("abc", "200")).toEqual({
+      error: "Invalid from/to",
+    });
+    expect(AnalyticsUtilsValidateTimeParams("100", "12x")).toEqual({
+      error: "Invalid from/to",
+    });
+    expect(AnalyticsUtilsValidateTimeParams("Infinity", undefined)).toEqual({
+      error: "Invalid from/to",
+    });
+    expect(
+      AnalyticsUtilsValidateTimeParams(["1"], undefined),
+    ).toEqual({ error: "Invalid from/to" });
+  });
+});
+
+describe("AnalyticsRequestAbortWatcher", () => {
+  const emitter = () => {
+    const handlers: Record<string, Array<() => void>> = {};
+    return {
+      once: (event: string, cb: () => void) => {
+        (handlers[event] = handlers[event] || []).push(cb);
+      },
+      emit: (event: string) => {
+        for (const cb of handlers[event] || []) cb();
+      },
+    };
+  };
+
+  it("reports an aborted request when the socket closes before the reply ends", () => {
+    const req = { raw: emitter() };
+    const res = { raw: { writableEnded: false, destroyed: false, ...emitter() } };
+    const watcher = AnalyticsRequestAbortWatcher(req, res);
+    expect(watcher.isAborted()).toBe(false);
+    res.raw.emit("close");
+    expect(watcher.isAborted()).toBe(true);
+  });
+
+  it("does not flag a completed response close", () => {
+    const req = { raw: emitter() };
+    const res = { raw: { writableEnded: true, destroyed: true, ...emitter() } };
+    const watcher = AnalyticsRequestAbortWatcher(req, res);
+    res.raw.emit("close");
+    expect(watcher.isAborted()).toBe(false);
+  });
+
+  it("detects an already destroyed response", () => {
+    const watcher = AnalyticsRequestAbortWatcher(
+      {},
+      { raw: { destroyed: true, writableEnded: false } },
+    );
+    expect(watcher.isAborted()).toBe(true);
   });
 });
 
@@ -155,13 +244,25 @@ describe("AnalyticsUtilsParseOffset", () => {
 });
 
 describe("AnalyticsUtilsParsePositiveInt", () => {
-  it("preserves the metrics limit semantics", () => {
-    expect(AnalyticsUtilsParsePositiveInt("12abc", 100)).toBe(12);
+  it("accepts strict positive integers and clamps to the max", () => {
+    expect(AnalyticsUtilsParsePositiveInt("10", 100)).toBe(10);
+    expect(AnalyticsUtilsParsePositiveInt(" 10 ", 100)).toBe(10);
+    expect(AnalyticsUtilsParsePositiveInt(10, 100)).toBe(10);
+    expect(AnalyticsUtilsParsePositiveInt("500", 100)).toBe(100);
+    expect(AnalyticsUtilsParsePositiveInt(500, 100)).toBe(100);
+  });
+
+  it("rejects partial, float, exponential and non-positive values", () => {
+    expect(AnalyticsUtilsParsePositiveInt("12abc", 100)).toBeNull();
+    expect(AnalyticsUtilsParsePositiveInt("1.5", 100)).toBeNull();
+    expect(AnalyticsUtilsParsePositiveInt(1.5, 100)).toBeNull();
+    expect(AnalyticsUtilsParsePositiveInt("1e2", 100)).toBeNull();
     expect(AnalyticsUtilsParsePositiveInt("0", 100)).toBeNull();
+    expect(AnalyticsUtilsParsePositiveInt(0, 100)).toBeNull();
     expect(AnalyticsUtilsParsePositiveInt("-3", 100)).toBeNull();
     expect(AnalyticsUtilsParsePositiveInt("abc", 100)).toBeNull();
-    expect(AnalyticsUtilsParsePositiveInt("500", 100)).toBe(100);
     expect(AnalyticsUtilsParsePositiveInt(undefined, 100)).toBeNull();
+    expect(AnalyticsUtilsParsePositiveInt(["10"], 100)).toBeNull();
   });
 });
 

@@ -100,6 +100,7 @@ describe("SignalNormalizationTimeUnixNano", () => {
     Infinity,
     1e20,
     "1e30",
+    "9000000000000000001",
     1.5,
     true,
     {},

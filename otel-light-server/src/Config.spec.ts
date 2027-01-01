@@ -615,3 +615,258 @@ describe("Config cron validation", () => {
     expect(mockModuleLogger.error).not.toHaveBeenCalled();
   });
 });
+
+describe("Config API_TRUST_PROXY, background clamps, PG timeouts and login rate limits (L6/M1/H2)", () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "otel-light-config-"));
+    jest.clearAllMocks();
+    delete process.env.API_TRUST_PROXY;
+    delete process.env.MAINTENANCE_FREQUENCY_HOURS;
+    delete process.env.CACHE_REFRESH_MINUTES;
+    delete process.env.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS;
+    delete process.env.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS;
+    delete process.env.LOGIN_RATE_LIMIT_MAX;
+    delete process.env.LOGIN_RATE_LIMIT_WINDOW_SECONDS;
+    delete process.env.AUTH_RATE_LIMIT_LOGIN_MAX;
+    delete process.env.AUTH_RATE_LIMIT_LOGIN_IP_MAX;
+    delete process.env.AUTH_RATE_LIMIT_WINDOW_SECONDS;
+  });
+
+  afterEach(async () => {
+    delete process.env.API_TRUST_PROXY;
+    delete process.env.MAINTENANCE_FREQUENCY_HOURS;
+    delete process.env.CACHE_REFRESH_MINUTES;
+    delete process.env.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS;
+    delete process.env.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS;
+    delete process.env.LOGIN_RATE_LIMIT_MAX;
+    delete process.env.LOGIN_RATE_LIMIT_WINDOW_SECONDS;
+    delete process.env.AUTH_RATE_LIMIT_LOGIN_MAX;
+    delete process.env.AUTH_RATE_LIMIT_LOGIN_IP_MAX;
+    delete process.env.AUTH_RATE_LIMIT_WINDOW_SECONDS;
+    await fs.remove(tmpDir);
+  });
+
+  const newConfig = async (configContent?: object): Promise<Config> => {
+    const configFile = path.join(tmpDir, "config.json");
+    if (configContent) {
+      await fs.writeJson(configFile, configContent);
+    }
+    const config = new Config();
+    config.CONFIG_FILE = configFile;
+    return config;
+  };
+
+  describe("API_TRUST_PROXY coercion", () => {
+    it.each([
+      [1, true],
+      [0, false],
+      [true, true],
+      [false, false],
+    ])("config value %p -> %p", async (value, expected) => {
+      const config = await newConfig({ API_TRUST_PROXY: value });
+      await config.reload();
+      expect(config.API_TRUST_PROXY).toBe(expected);
+    });
+
+    it.each([
+      ["yes", true],
+      ["true", true],
+      ["1", true],
+      ["no", false],
+      ["false", false],
+      ["0", false],
+    ])("config string %p -> %p", async (value, expected) => {
+      const config = await newConfig({ API_TRUST_PROXY: value });
+      await config.reload();
+      expect(config.API_TRUST_PROXY).toBe(expected);
+    });
+
+    it.each([
+      ["true", true],
+      ["1", true],
+      ["yes", true],
+      ["false", false],
+      ["0", false],
+      ["no", false],
+    ])("environment string %p -> %p", async (value, expected) => {
+      process.env.API_TRUST_PROXY = value;
+      const config = await newConfig();
+      await config.reload();
+      expect(config.API_TRUST_PROXY).toBe(expected);
+    });
+
+    it("falls back to false and warns for an invalid value", async () => {
+      const config = await newConfig({ API_TRUST_PROXY: "maybe" });
+      await config.reload();
+      expect(config.API_TRUST_PROXY).toBe(false);
+      expect(mockModuleLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("Invalid boolean value"),
+      );
+    });
+  });
+
+  describe("background interval clamps", () => {
+    it.each([
+      [0, 1],
+      [-5, 1],
+      [9999, 168],
+      [12, 12],
+    ])("MAINTENANCE_FREQUENCY_HOURS %p -> %p", async (value, expected) => {
+      const config = await newConfig({ MAINTENANCE_FREQUENCY_HOURS: value });
+      await config.reload();
+      expect(config.MAINTENANCE_FREQUENCY_HOURS).toBe(expected);
+    });
+
+    it("falls back to 6 for a non-finite MAINTENANCE_FREQUENCY_HOURS", async () => {
+      const config = await newConfig();
+      config.MAINTENANCE_FREQUENCY_HOURS = Number.NaN;
+      await config.reload();
+      expect(config.MAINTENANCE_FREQUENCY_HOURS).toBe(6);
+    });
+
+    it.each([
+      [0, 1],
+      [99999, 1440],
+      [25, 25],
+    ])("CACHE_REFRESH_MINUTES %p -> %p", async (value, expected) => {
+      const config = await newConfig({ CACHE_REFRESH_MINUTES: value });
+      await config.reload();
+      expect(config.CACHE_REFRESH_MINUTES).toBe(expected);
+    });
+
+    it("applies the clamps again on repeated reloads", async () => {
+      const config = await newConfig({ MAINTENANCE_FREQUENCY_HOURS: 0 });
+      await config.reload();
+      expect(config.MAINTENANCE_FREQUENCY_HOURS).toBe(1);
+      await config.reload();
+      expect(config.MAINTENANCE_FREQUENCY_HOURS).toBe(1);
+    });
+  });
+
+  describe("PostgreSQL timeout defaults", () => {
+    it("defaults to a 30 s statement timeout and disabled idle timeout", async () => {
+      const config = await newConfig();
+      await config.reload();
+      expect(config.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS).toBe(30000);
+      expect(config.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS).toBe(0);
+    });
+
+    it("reads overrides from the config file and environment", async () => {
+      const fromFile = await newConfig({
+        DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS: 5000,
+        DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS: 15000,
+      });
+      await fromFile.reload();
+      expect(fromFile.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS).toBe(5000);
+      expect(fromFile.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS).toBe(
+        15000,
+      );
+
+      process.env.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS = "0";
+      process.env.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS = "60000";
+      const fromEnv = await newConfig();
+      await fromEnv.reload();
+      expect(fromEnv.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS).toBe(0);
+      expect(fromEnv.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS).toBe(
+        60000,
+      );
+    });
+
+    it("clamps out-of-range timeout values", async () => {
+      const config = await newConfig({
+        DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS: 99999999,
+        DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS: 99999999,
+      });
+      await config.reload();
+      expect(config.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS).toBe(600000);
+      expect(config.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS).toBe(
+        3600000,
+      );
+
+      const negative = await newConfig({
+        DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS: -1,
+        DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS: -1,
+      });
+      await negative.reload();
+      expect(negative.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS).toBe(0);
+      expect(
+        negative.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+      ).toBe(0);
+    });
+  });
+
+  describe("login rate limit single source of truth (M1)", () => {
+    it("maps legacy LOGIN_RATE_LIMIT_MAX=0 onto AUTH_RATE_LIMIT_LOGIN_MAX", async () => {
+      const config = await newConfig({ LOGIN_RATE_LIMIT_MAX: 0 });
+      await config.reload();
+      expect(config.AUTH_RATE_LIMIT_LOGIN_MAX).toBe(0);
+      expect(mockModuleLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("LOGIN_RATE_LIMIT_MAX is deprecated"),
+      );
+    });
+
+    it("maps legacy legacy values and the window from the environment", async () => {
+      process.env.LOGIN_RATE_LIMIT_MAX = "5";
+      process.env.LOGIN_RATE_LIMIT_WINDOW_SECONDS = "120";
+      const config = await newConfig();
+      await config.reload();
+      expect(config.AUTH_RATE_LIMIT_LOGIN_MAX).toBe(5);
+      expect(config.AUTH_RATE_LIMIT_WINDOW_SECONDS).toBe(120);
+    });
+
+    it("keeps explicit AUTH_RATE_LIMIT_LOGIN_MAX and warns that the legacy one is ignored", async () => {
+      const config = await newConfig({
+        AUTH_RATE_LIMIT_LOGIN_MAX: 3,
+        LOGIN_RATE_LIMIT_MAX: 5,
+      });
+      await config.reload();
+      expect(config.AUTH_RATE_LIMIT_LOGIN_MAX).toBe(3);
+      expect(mockModuleLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "LOGIN_RATE_LIMIT_MAX is deprecated and ignored because AUTH_RATE_LIMIT_LOGIN_MAX is set",
+        ),
+      );
+    });
+
+    it("keeps explicit AUTH_RATE_LIMIT_LOGIN_MAX even when it equals the default", async () => {
+      const config = await newConfig({
+        AUTH_RATE_LIMIT_LOGIN_MAX: 10,
+        LOGIN_RATE_LIMIT_MAX: 5,
+      });
+      await config.reload();
+      expect(config.AUTH_RATE_LIMIT_LOGIN_MAX).toBe(10);
+    });
+
+    it("uses defaults 10 / 0 / 60 when neither field is configured", async () => {
+      const config = await newConfig();
+      await config.reload();
+      expect(config.AUTH_RATE_LIMIT_LOGIN_MAX).toBe(10);
+      expect(config.AUTH_RATE_LIMIT_LOGIN_IP_MAX).toBe(0);
+      expect(config.AUTH_RATE_LIMIT_WINDOW_SECONDS).toBe(60);
+    });
+
+    it("clamps AUTH_RATE_LIMIT_* fields", async () => {
+      const high = await newConfig({
+        AUTH_RATE_LIMIT_LOGIN_MAX: 999_999,
+        AUTH_RATE_LIMIT_LOGIN_IP_MAX: 999_999,
+        AUTH_RATE_LIMIT_WINDOW_SECONDS: 999_999,
+      });
+      await high.reload();
+      expect(high.AUTH_RATE_LIMIT_LOGIN_MAX).toBe(100_000);
+      expect(high.AUTH_RATE_LIMIT_LOGIN_IP_MAX).toBe(100_000);
+      expect(high.AUTH_RATE_LIMIT_WINDOW_SECONDS).toBe(86400);
+
+      const low = await newConfig({
+        AUTH_RATE_LIMIT_LOGIN_MAX: -1,
+        AUTH_RATE_LIMIT_LOGIN_IP_MAX: -1,
+        AUTH_RATE_LIMIT_WINDOW_SECONDS: 0,
+      });
+      await low.reload();
+      expect(low.AUTH_RATE_LIMIT_LOGIN_MAX).toBe(0);
+      expect(low.AUTH_RATE_LIMIT_LOGIN_IP_MAX).toBe(0);
+      expect(low.AUTH_RATE_LIMIT_WINDOW_SECONDS).toBe(1);
+    });
+  });
+});
