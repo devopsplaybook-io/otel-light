@@ -38,6 +38,39 @@ export function ConfigClampNumber(
   return truncate ? Math.trunc(clamped) : clamped;
 }
 
+const TRUTHY_STRINGS = ["true", "1", "yes", "on"];
+const FALSY_STRINGS = ["false", "0", "no", "off"];
+
+// Config file JSON values are not coerced by common-utils ConfigBase (only
+// environment strings are), so a boolean setting may arrive as a number or an
+// arbitrary string. Normalize it explicitly instead of relying on `=== true`.
+export function ConfigParseBoolean(value: unknown, fallback = false): boolean {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    logger.warn(
+      `Invalid boolean value ${String(value)}; using ${String(fallback)}.`,
+    );
+    return fallback;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (TRUTHY_STRINGS.includes(normalized)) return true;
+    if (FALSY_STRINGS.includes(normalized)) return false;
+    logger.warn(
+      `Invalid boolean value "${value}"; using ${String(fallback)}.`,
+    );
+    return fallback;
+  }
+  logger.warn(
+    `Invalid boolean value ${String(value)}; using ${String(fallback)}.`,
+  );
+  return fallback;
+}
+
 export class Config extends ConfigBase {
   // Project-specific OTel defaults (override ConfigBase empty-string defaults)
   public OPENTELEMETRY_COLLECTOR_HTTP_TRACES =
@@ -63,8 +96,22 @@ export class Config extends ConfigBase {
   // Security / rate limits (0 disables a limit). Read once at startup.
   public INGESTION_RATE_LIMIT_MAX = 3000;
   public INGESTION_RATE_LIMIT_WINDOW_SECONDS = 60;
+  // Deprecated aliases: mapped onto AUTH_RATE_LIMIT_LOGIN_MAX /
+  // AUTH_RATE_LIMIT_WINDOW_SECONDS in reload() only when the AUTH_* fields
+  // are not explicitly configured.
   public LOGIN_RATE_LIMIT_MAX = 10;
   public LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60;
+  // Single source of truth for login rate limiting (common-utils
+  // UsersRoutes). 0 disables the corresponding limit.
+  public AUTH_RATE_LIMIT_LOGIN_MAX = 10;
+  public AUTH_RATE_LIMIT_LOGIN_IP_MAX = 0;
+  public AUTH_RATE_LIMIT_WINDOW_SECONDS = 60;
+
+  // PostgreSQL pool timeouts (read once at DbUtilsInit; restart required).
+  // Non-zero default bounds every statement so an expensive analytics query
+  // cannot pin a connection indefinitely. 0 disables.
+  public DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS = 30_000;
+  public DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS = 0;
   // Only enable behind a trusted reverse proxy that overwrites
   // X-Forwarded-For; otherwise clients can spoof their rate-limit key.
   public API_TRUST_PROXY = false;
@@ -152,6 +199,13 @@ export class Config extends ConfigBase {
     this.addConfigField({ field: "INGESTION_RATE_LIMIT_WINDOW_SECONDS" });
     this.addConfigField({ field: "LOGIN_RATE_LIMIT_MAX" });
     this.addConfigField({ field: "LOGIN_RATE_LIMIT_WINDOW_SECONDS" });
+    this.addConfigField({ field: "AUTH_RATE_LIMIT_LOGIN_MAX" });
+    this.addConfigField({ field: "AUTH_RATE_LIMIT_LOGIN_IP_MAX" });
+    this.addConfigField({ field: "AUTH_RATE_LIMIT_WINDOW_SECONDS" });
+    this.addConfigField({ field: "DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS" });
+    this.addConfigField({
+      field: "DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS",
+    });
     this.addConfigField({ field: "API_TRUST_PROXY" });
     this.addConfigField({ field: "ANALYTICS_STATS_SAMPLE_CAP" });
     this.addConfigField({ field: "ANALYTICS_STATS_CACHE_TTL_SECONDS" });
@@ -201,9 +255,52 @@ export class Config extends ConfigBase {
       STATIC_REPORT_SCHEDULE_CRON: this.STATIC_REPORT_SCHEDULE_CRON,
       MOST_CALLED_TRACES_SCHEDULE_CRON: this.MOST_CALLED_TRACES_SCHEDULE_CRON,
     };
+    const configFileContent = await fse
+      .readJson(this.CONFIG_FILE)
+      .catch(() => ({} as Record<string, unknown>));
+    // ConfigBase rejects boolean strings outside true/false/1/0/yes/no.
+    // API_TRUST_PROXY is coerced leniently (on/off, or invalid -> fallback +
+    // warning), so temporarily shield ConfigBase from such values.
+    const rawTrustProxy =
+      process.env.API_TRUST_PROXY !== undefined
+        ? process.env.API_TRUST_PROXY
+        : configFileContent &&
+            typeof configFileContent === "object" &&
+            Object.prototype.hasOwnProperty.call(
+              configFileContent,
+              "API_TRUST_PROXY",
+            ) &&
+            (configFileContent as Record<string, unknown>).API_TRUST_PROXY !==
+              undefined
+          ? (configFileContent as Record<string, unknown>).API_TRUST_PROXY
+          : undefined;
+    let trustProxyEnvOverride:
+      | { had: boolean; previous: string | undefined }
+      | undefined;
+    if (typeof rawTrustProxy === "string") {
+      const normalized = rawTrustProxy.trim().toLowerCase();
+      if (!["true", "1", "yes", "false", "0", "no"].includes(normalized)) {
+        const coerced = ConfigParseBoolean(rawTrustProxy, false);
+        trustProxyEnvOverride = {
+          had: Object.prototype.hasOwnProperty.call(
+            process.env,
+            "API_TRUST_PROXY",
+          ),
+          previous: process.env.API_TRUST_PROXY,
+        };
+        process.env.API_TRUST_PROXY = coerced ? "true" : "false";
+      }
+    }
     try {
       await super.reload((message: string) => logger.info(message));
     } finally {
+      if (trustProxyEnvOverride) {
+        if (trustProxyEnvOverride.had) {
+          process.env.API_TRUST_PROXY = trustProxyEnvOverride.previous;
+        } else {
+          delete process.env.API_TRUST_PROXY;
+        }
+      }
       this.JWT_KEY = jwtKey;
     }
     this.warnIfDefaultJWTKey();
@@ -257,7 +354,59 @@ export class Config extends ConfigBase {
       1,
       86400,
     );
-    this.API_TRUST_PROXY = this.API_TRUST_PROXY === true;
+    this.applyDeprecatedLoginRateLimits(configFileContent);
+    this.AUTH_RATE_LIMIT_LOGIN_MAX = this.clampInteger(
+      "AUTH_RATE_LIMIT_LOGIN_MAX",
+      this.AUTH_RATE_LIMIT_LOGIN_MAX,
+      10,
+      0,
+      100_000,
+    );
+    this.AUTH_RATE_LIMIT_LOGIN_IP_MAX = this.clampInteger(
+      "AUTH_RATE_LIMIT_LOGIN_IP_MAX",
+      this.AUTH_RATE_LIMIT_LOGIN_IP_MAX,
+      0,
+      0,
+      100_000,
+    );
+    this.AUTH_RATE_LIMIT_WINDOW_SECONDS = this.clampInteger(
+      "AUTH_RATE_LIMIT_WINDOW_SECONDS",
+      this.AUTH_RATE_LIMIT_WINDOW_SECONDS,
+      60,
+      1,
+      86400,
+    );
+    this.API_TRUST_PROXY = ConfigParseBoolean(this.API_TRUST_PROXY, false);
+
+    this.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS = this.clampInteger(
+      "DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS",
+      this.DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS,
+      30_000,
+      0,
+      600_000,
+    );
+    this.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS =
+      this.clampInteger(
+        "DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS",
+        this.DATABASE_POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+        0,
+        0,
+        3_600_000,
+      );
+    this.MAINTENANCE_FREQUENCY_HOURS = this.clampInteger(
+      "MAINTENANCE_FREQUENCY_HOURS",
+      this.MAINTENANCE_FREQUENCY_HOURS,
+      6,
+      1,
+      168,
+    );
+    this.CACHE_REFRESH_MINUTES = this.clampInteger(
+      "CACHE_REFRESH_MINUTES",
+      this.CACHE_REFRESH_MINUTES,
+      10,
+      1,
+      1440,
+    );
 
     this.SCHEDULED_JOB_JITTER_MINUTES = ConfigClampNumber(
       this.SCHEDULED_JOB_JITTER_MINUTES,
@@ -372,6 +521,51 @@ export class Config extends ConfigBase {
       0,
       1440,
     );
+  }
+
+  // LOGIN_RATE_LIMIT_* are deprecated host-side aliases. common-utils
+  // UsersRoutes is the single source of truth and reads AUTH_RATE_LIMIT_*;
+  // legacy settings are mapped onto the AUTH_* fields only when those were not
+  // explicitly configured (environment or config file), so existing
+  // LOGIN_RATE_LIMIT_MAX=0 "disable" configs keep working.
+  private applyDeprecatedLoginRateLimits(
+    fileContent: Record<string, unknown>,
+  ): void {
+    const explicit = (field: string): boolean =>
+      process.env[field] !== undefined ||
+      (fileContent !== null &&
+        typeof fileContent === "object" &&
+        Object.prototype.hasOwnProperty.call(fileContent, field) &&
+        (fileContent as Record<string, unknown>)[field] !== undefined);
+
+    const legacyMaxExplicit = explicit("LOGIN_RATE_LIMIT_MAX");
+    const authMaxExplicit = explicit("AUTH_RATE_LIMIT_LOGIN_MAX");
+    if (legacyMaxExplicit && !authMaxExplicit) {
+      this.AUTH_RATE_LIMIT_LOGIN_MAX = this.LOGIN_RATE_LIMIT_MAX;
+      logger.warn(
+        "LOGIN_RATE_LIMIT_MAX is deprecated; add AUTH_RATE_LIMIT_LOGIN_MAX instead (mapped to " +
+          `${this.AUTH_RATE_LIMIT_LOGIN_MAX}).`,
+      );
+    } else if (legacyMaxExplicit && authMaxExplicit) {
+      logger.warn(
+        "LOGIN_RATE_LIMIT_MAX is deprecated and ignored because AUTH_RATE_LIMIT_LOGIN_MAX is set.",
+      );
+    }
+
+    const legacyWindowExplicit = explicit("LOGIN_RATE_LIMIT_WINDOW_SECONDS");
+    const authWindowExplicit = explicit("AUTH_RATE_LIMIT_WINDOW_SECONDS");
+    if (legacyWindowExplicit && !authWindowExplicit) {
+      this.AUTH_RATE_LIMIT_WINDOW_SECONDS =
+        this.LOGIN_RATE_LIMIT_WINDOW_SECONDS;
+      logger.warn(
+        "LOGIN_RATE_LIMIT_WINDOW_SECONDS is deprecated; add AUTH_RATE_LIMIT_WINDOW_SECONDS instead (mapped to " +
+          `${this.AUTH_RATE_LIMIT_WINDOW_SECONDS}).`,
+      );
+    } else if (legacyWindowExplicit && authWindowExplicit) {
+      logger.warn(
+        "LOGIN_RATE_LIMIT_WINDOW_SECONDS is deprecated and ignored because AUTH_RATE_LIMIT_WINDOW_SECONDS is set.",
+      );
+    }
   }
 
   private clampInteger(

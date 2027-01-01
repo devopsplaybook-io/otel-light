@@ -1,12 +1,12 @@
 // M2 regression: database/driver details must never reach a client on a 5xx
 // response, while 4xx validation messages and codes stay actionable.
 
-import { FastifyErrorHandlerRegister } from "@devopsplaybook.io/common-utils";
 import Fastify from "fastify";
+import { DbErrorIsStatementTimeout, HttpErrorHandlerRegister } from "./HttpErrorHandler";
 
 function buildApp(): ReturnType<typeof Fastify> {
   const app = Fastify({ logger: false });
-  FastifyErrorHandlerRegister(app);
+  HttpErrorHandlerRegister(app);
   app.register(async (instance) => {
     instance.get("/db-error", async () => {
       const error = new Error(
@@ -14,6 +14,16 @@ function buildApp(): ReturnType<typeof Fastify> {
       ) as Error & { code: string };
       error.code = "42883";
       throw error;
+    });
+    instance.get("/statement-timeout", async () => {
+      const error = new Error(
+        "canceling statement due to statement timeout",
+      ) as Error & { code: string };
+      error.code = "57014";
+      throw error;
+    });
+    instance.get("/statement-timeout-message", async () => {
+      throw new Error("ERROR: statement timeout exceeded");
     });
     instance.get("/validation-error", async () => {
       const error = new Error("limit must be an integer") as Error & {
@@ -54,6 +64,44 @@ describe("HTTP error handler (M2)", () => {
     expect(res.body).not.toContain(
       "operator does not exist: character varying = integer",
     );
+  });
+
+  it("maps a PostgreSQL statement timeout (SQLSTATE 57014) to 504", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: "/statement-timeout",
+    });
+
+    expect(res.statusCode).toBe(504);
+    expect(res.json()).toEqual({
+      statusCode: 504,
+      error: "Gateway Timeout",
+      code: "DB_STATEMENT_TIMEOUT",
+      message:
+        "The database query timed out (statement timeout). Narrow the requested time range or increase DATABASE_POSTGRES_STATEMENT_TIMEOUT_MS.",
+    });
+    expect(res.json().message).toContain("statement timeout");
+  });
+
+  it("maps statement-timeout error messages even without the SQLSTATE", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: "/statement-timeout-message",
+    });
+    expect(res.statusCode).toBe(504);
+    expect(res.json().code).toBe("DB_STATEMENT_TIMEOUT");
+  });
+
+  it("recognizes timeout errors by code or message", () => {
+    expect(DbErrorIsStatementTimeout({ code: "57014" })).toBe(true);
+    expect(
+      DbErrorIsStatementTimeout(
+        new Error("canceling statement due to statement timeout"),
+      ),
+    ).toBe(true);
+    expect(DbErrorIsStatementTimeout({ code: "42883" })).toBe(false);
+    expect(DbErrorIsStatementTimeout(new Error("boom"))).toBe(false);
+    expect(DbErrorIsStatementTimeout(null)).toBe(false);
   });
 
   it("keeps the message and code of a 4xx validation error", async () => {

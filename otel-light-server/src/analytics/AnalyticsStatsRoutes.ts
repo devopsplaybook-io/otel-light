@@ -3,10 +3,11 @@ import { AuthHasScope } from "@devopsplaybook.io/common-utils";
 import { DbUtilsNoTelemetryQuerySQL } from "../utils-std-ts/DbUtilsNoTelemetry";
 import { SpanStatusCode } from "@opentelemetry/api";
 import {
+  AnalyticsRequestAbortWatcher,
   AnalyticsUtilsCompressJson,
   AnalyticsUtilsGetDefaultFromTime24h,
   AnalyticsUtilsGetSQLVariable,
-  AnalyticsUtilsGetTimeParam,
+  AnalyticsUtilsValidateTimeParams,
 } from "./AnalyticsUtils";
 import {
   AnalyticsStatsCacheBuildKey,
@@ -110,14 +111,17 @@ function buildTracesRootsFilter(
   // Default window: bound the aggregation scan unless the caller asked for an
   // explicit range (the web UI always sends `from`). Windows are rounded to
   // whole minutes so repeated loads are deterministic and share a cache entry.
+  const timeParams = AnalyticsUtilsValidateTimeParams(query.from, query.to);
+  if ("error" in timeParams) {
+    return { error: timeParams.error };
+  }
   const fromTime = roundTimeDownToMinute(
-    AnalyticsUtilsGetTimeParam(
-      query.from || AnalyticsUtilsGetDefaultFromTime24h(),
-    ),
+    timeParams.from ?? AnalyticsUtilsGetDefaultFromTime24h(),
   );
-  const toTime = query.to
-    ? roundTimeUpToMinute(AnalyticsUtilsGetTimeParam(query.to))
-    : undefined;
+  const toTime =
+    timeParams.to !== undefined
+      ? roundTimeUpToMinute(timeParams.to)
+      : undefined;
 
   rootsWhere +=
     ` AND ${q("startTime")} >= ` +
@@ -245,31 +249,15 @@ export class AnalyticsStatsRoutes {
 
       // Bound the scan: default the lower side to the last 24 h and reject a
       // bucket width/window combination that would produce too many buckets.
-      const fromTime = (() => {
-        const fromParam = req.query.from;
-        if (
-          fromParam === undefined ||
-          fromParam === null ||
-          String(fromParam).trim() === ""
-        ) {
-          return AnalyticsUtilsGetDefaultFromTime24h();
-        }
-        return Number(AnalyticsUtilsGetTimeParam(fromParam));
-      })();
-      if (!Number.isFinite(fromTime)) {
-        return res.status(400).send({ error: "Invalid from/to" });
+      const timeParams = AnalyticsUtilsValidateTimeParams(
+        req.query.from,
+        req.query.to,
+      );
+      if ("error" in timeParams) {
+        return res.status(400).send({ error: timeParams.error });
       }
-      let toTime: number | undefined;
-      if (
-        req.query.to !== undefined &&
-        req.query.to !== null &&
-        String(req.query.to).trim() !== ""
-      ) {
-        toTime = Number(AnalyticsUtilsGetTimeParam(req.query.to));
-        if (!Number.isFinite(toTime)) {
-          return res.status(400).send({ error: "Invalid from/to" });
-        }
-      }
+      const fromTime = timeParams.from ?? AnalyticsUtilsGetDefaultFromTime24h();
+      const toTime = timeParams.to;
 
       let bucketNs = DEFAULT_LOGS_STATS_BUCKET_NS;
       if (
@@ -407,6 +395,7 @@ export class AnalyticsStatsRoutes {
         return;
       }
 
+      const abortWatcher = AnalyticsRequestAbortWatcher(req, res);
       const rootFilterSpan = startPhaseSpan(req, "TracesStatsRootFilter");
       const dbType = DbUtilsGetType();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -466,6 +455,10 @@ export class AnalyticsStatsRoutes {
         throw err;
       } finally {
         aggregateSpan?.end();
+      }
+
+      if (abortWatcher.isAborted()) {
+        return;
       }
 
       // Deterministic, bounded stride sample of full-trace durations (same
@@ -540,15 +533,21 @@ export class AnalyticsStatsRoutes {
         groups: await AnalyticsUtilsCompressJson(groups, "gzip"),
         compressed: true,
       };
+      if (abortWatcher.isAborted()) {
+        return;
+      }
       const cacheSetSpan = startPhaseSpan(req, "TracesStatsCacheSet");
       AnalyticsStatsCacheSet(cacheKey, payload);
       cacheSetSpan?.end();
       return res.status(200).send(payload);
     });
 
-    // Traces summary: one indexed GROUP BY over root spans only. It serves
-    // the Home KPIs and the Aggregated view without the all-spans join of
-    // /traces/stats. Response shape is identical to /traces/stats.
+    // Traces summary: one indexed GROUP BY over canonical root spans only.
+    // It serves the Home KPIs and the Aggregated view without the all-spans
+    // join/percentile sample of /traces/stats, so its groups omit
+    // avgSpanCount (and its percentiles sample root durations, not trace
+    // durations). Prefer it for dashboards; /traces/stats remains available
+    // for clients that need the full-trace fields.
     fastify.get<{
       Querystring: TracesRootsQuery;
     }>("/traces/summary", async (req, res) => {
@@ -558,6 +557,7 @@ export class AnalyticsStatsRoutes {
         return;
       }
 
+      const abortWatcher = AnalyticsRequestAbortWatcher(req, res);
       const rootFilterSpan = startPhaseSpan(req, "TracesSummaryRootFilter");
       const dbType = DbUtilsGetType();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -599,14 +599,10 @@ export class AnalyticsStatsRoutes {
         return res.status(200).send(cached);
       }
 
-      // SQLite binds `?` by textual position: the status placeholder sits in
-      // the SELECT list, before the WHERE placeholders, so it is bound first.
-      // Postgres uses an explicit $N index and appends it after rootsWhere.
+      // The status placeholder sits in the outer SELECT list, after the CTE
+      // placeholders in SQL text, so both dialects bind rootsWhere then ERROR.
       const statusCodeVarIdx = rootsParams.length + 1;
-      const summaryParams =
-        dbType === "sqlite"
-          ? [SpanStatusCode.ERROR, ...rootsParams]
-          : [...rootsParams, SpanStatusCode.ERROR];
+      const summaryParams = [...rootsParams, SpanStatusCode.ERROR];
 
       const aggregateSpan = startPhaseSpan(req, "TracesSummaryAggregate");
       let rawRows;
@@ -625,10 +621,15 @@ export class AnalyticsStatsRoutes {
         aggregateSpan?.end();
       }
 
+      if (abortWatcher.isAborted()) {
+        return;
+      }
+
       // Root spans are the trace itself here: nbErrors counts root-span
       // errors and avgDuration is the root span duration, so no all-spans
       // join is needed. P90/P95 come from a bounded deterministic sample of
-      // root spans (stride from the exact total, capped like /traces/stats).
+      // canonical root spans (stride from the exact total, capped like
+      // /traces/stats).
       const sampleDurations: Record<string, number[]> = {};
       const totalTraces = rawRows.reduce(
         (sum: number, row: { traceCount: number }) =>
@@ -704,6 +705,9 @@ export class AnalyticsStatsRoutes {
         groups: await AnalyticsUtilsCompressJson(groups, "gzip"),
         compressed: true,
       };
+      if (abortWatcher.isAborted()) {
+        return;
+      }
       const cacheSetSpan = startPhaseSpan(req, "TracesSummaryCacheSet");
       AnalyticsStatsCacheSet(cacheKey, payload);
       cacheSetSpan?.end();
@@ -731,24 +735,38 @@ const SQL_QUERIES = {
       GROUP BY severity, bucketIdx
       ORDER BY bucketIdx`,
   }),
-  // Deterministic, bounded sample of per-trace durations (MAX(endTime) −
+  // Deterministic, bounded sample of full-trace durations (MAX(endTime) −
   // MIN(startTime), the same measure as avgDuration) reused for the P90/P95
-  // percentiles. Root spans are sampled first with the same hash/rowid stride
-  // as TRACES_SUMMARY_DURATION_SAMPLE (at most `cap` rows) and only the spans
-  // of those sampled traceIds are joined for the whole-trace bounds: bounded
-  // work, identical results for identical requests (no RANDOM). The stride
-  // and limit placeholders are the last bound parameters (after rootsWhere).
+  // percentiles. Canonical roots are selected first (one per traceId, earliest
+  // startTime then spanId), sampled with the hash/rowid stride (at most `cap`
+  // rows), then only the spans of those sampled traceIds are joined for the
+  // whole-trace bounds: bounded work, identical results for identical requests
+  // (no RANDOM). The stride and limit placeholders are the last bound
+  // parameters (after rootsWhere).
   TRACES_DURATION_SAMPLE: (
     rootsWhere: string,
     strideParamIdx: number,
     limitParamIdx: number,
   ) => ({
     postgres: `
-      WITH sampled_roots AS MATERIALIZED (
-        SELECT "traceId", "name", "serviceName", "serviceVersion"
+      WITH matching_roots AS MATERIALIZED (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId"
         FROM traces
         WHERE ${rootsWhere}
-          AND (abs(hashtext("traceId" || ':' || "spanId")::bigint) % $${strideParamIdx}) = 0
+      ),
+      roots AS (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "spanId"
+        FROM (
+          SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId",
+                 ROW_NUMBER() OVER (PARTITION BY "traceId" ORDER BY "startTime" ASC, "spanId" ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
+      ),
+      sampled_roots AS MATERIALIZED (
+        SELECT "traceId", "name", "serviceName", "serviceVersion"
+        FROM roots
+        WHERE (abs(hashtext("traceId" || ':' || "spanId")::bigint) % $${strideParamIdx}) = 0
         LIMIT $${limitParamIdx}
       ),
       trace_durations AS (
@@ -766,11 +784,24 @@ const SQL_QUERIES = {
       FROM trace_durations d
       JOIN sampled_roots r ON r."traceId" = d."traceId"`,
     sqlite: `
-      WITH sampled_roots AS MATERIALIZED (
-        SELECT traceId, name, serviceName, serviceVersion
+      WITH matching_roots AS MATERIALIZED (
+        SELECT traceId, name, serviceName, serviceVersion, startTime, spanId, rowid AS rootRowId
         FROM traces
         WHERE ${rootsWhere}
-          AND (rowid % ?) = 0
+      ),
+      roots AS (
+        SELECT traceId, name, serviceName, serviceVersion, rootRowId
+        FROM (
+          SELECT traceId, name, serviceName, serviceVersion, startTime, spanId, rootRowId,
+                 ROW_NUMBER() OVER (PARTITION BY traceId ORDER BY startTime ASC, spanId ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
+      ),
+      sampled_roots AS MATERIALIZED (
+        SELECT traceId, name, serviceName, serviceVersion
+        FROM roots
+        WHERE (rootRowId % ?) = 0
         LIMIT ?
       ),
       trace_durations AS (
@@ -788,112 +819,198 @@ const SQL_QUERIES = {
       FROM trace_durations d
       JOIN sampled_roots r ON r.traceId = d.traceId`,
   }),
-  // Root-span-only aggregate: total traces and root-span errors per
-  // (serviceName, serviceVersion, name). One GROUP BY over the rows matched
-  // by the shared roots filter, no trace join and no sampling.
+  // Root-only aggregate over canonical roots: total traces and root-span
+  // errors per (serviceName, serviceVersion, name). A multi-root trace is
+  // counted once, using its earliest root (startTime ASC, spanId ASC) among
+  // the roots matching the shared filter; no child-span join and no sampling.
   TRACES_SUMMARY: (rootsWhere: string, statusCodeVarIdx: number) => ({
     postgres: `
+      WITH matching_roots AS MATERIALIZED (
+        SELECT "traceId", "serviceName", "serviceVersion", "name",
+               "startTime", "spanId", "statusCode", "endTime"
+        FROM traces
+        WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT "traceId", "serviceName", "serviceVersion", "name", "statusCode", "endTime", "startTime"
+        FROM (
+          SELECT "traceId", "serviceName", "serviceVersion", "name",
+                 "startTime", "spanId", "statusCode", "endTime",
+                 ROW_NUMBER() OVER (PARTITION BY "traceId" ORDER BY "startTime" ASC, "spanId" ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
+      )
       SELECT "serviceName",
              "serviceVersion",
              "name",
              COUNT(*)::int AS "traceCount",
              SUM(CASE WHEN "statusCode" = $${statusCodeVarIdx} THEN 1 ELSE 0 END)::int AS "nbErrors",
              AVG("endTime" - "startTime")::float AS "avgDuration"
-      FROM traces
-      WHERE ${rootsWhere}
+      FROM roots
       GROUP BY "serviceName", "serviceVersion", "name"
       ORDER BY "traceCount" DESC`,
     sqlite: `
+      WITH matching_roots AS MATERIALIZED (
+        SELECT traceId, serviceName, serviceVersion, name,
+               startTime, spanId, statusCode, endTime
+        FROM traces
+        WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT traceId, serviceName, serviceVersion, name, statusCode, endTime, startTime
+        FROM (
+          SELECT traceId, serviceName, serviceVersion, name,
+                 startTime, spanId, statusCode, endTime,
+                 ROW_NUMBER() OVER (PARTITION BY traceId ORDER BY startTime ASC, spanId ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
+      )
       SELECT serviceName,
              serviceVersion,
              name,
              COUNT(*) AS traceCount,
              SUM(CASE WHEN statusCode = ? THEN 1 ELSE 0 END) AS nbErrors,
              AVG(endTime - startTime) AS avgDuration
-      FROM traces
-      WHERE ${rootsWhere}
+      FROM roots
       GROUP BY serviceName, serviceVersion, name
       ORDER BY traceCount DESC`,
   }),
-  // Bounded deterministic sample of root-span durations for P90/P95:
-  // every `stride`-th root row, at most `cap` rows. Same placeholder scheme
-  // as TRACES_ROOT_SAMPLE in Recommendation.ts (hash stride on Postgres,
-  // rowid on SQLite).
+  // Bounded deterministic sample of canonical root-span durations for P90/P95:
+  // every `stride`-th canonical root, at most `cap` rows. Same placeholder
+  // scheme as TRACES_DURATION_SAMPLE (hash stride on Postgres, rowid on
+  // SQLite). The SQLite `rowid` is carried through the CTEs as `rootRowId` so
+  // the stride refers to the original traces row, not an ephemeral CTE one.
   TRACES_SUMMARY_DURATION_SAMPLE: (
     rootsWhere: string,
     strideParamIdx: number,
     limitParamIdx: number,
   ) => ({
     postgres: `
+      WITH matching_roots AS MATERIALIZED (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId", "endTime"
+        FROM traces
+        WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "spanId", "endTime", "startTime"
+        FROM (
+          SELECT "traceId", "name", "serviceName", "serviceVersion",
+                 "startTime", "spanId", "endTime",
+                 ROW_NUMBER() OVER (PARTITION BY "traceId" ORDER BY "startTime" ASC, "spanId" ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
+      )
       SELECT "name",
              "serviceName",
              "serviceVersion",
              ("endTime" - "startTime") AS "duration"
-      FROM traces
-      WHERE ${rootsWhere}
-        AND (abs(hashtext("traceId" || ':' || "spanId")::bigint) % $${strideParamIdx}) = 0
+      FROM roots
+      WHERE (abs(hashtext("traceId" || ':' || "spanId")::bigint) % $${strideParamIdx}) = 0
       LIMIT $${limitParamIdx}`,
     sqlite: `
+      WITH matching_roots AS MATERIALIZED (
+        SELECT traceId, name, serviceName, serviceVersion, startTime, spanId, endTime, rowid AS rootRowId
+        FROM traces
+        WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT traceId, name, serviceName, serviceVersion, endTime, startTime, rootRowId
+        FROM (
+          SELECT traceId, name, serviceName, serviceVersion,
+                 startTime, spanId, endTime, rootRowId,
+                 ROW_NUMBER() OVER (PARTITION BY traceId ORDER BY startTime ASC, spanId ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
+      )
       SELECT name,
              serviceName,
              serviceVersion,
              (endTime - startTime) AS duration
-      FROM traces
-      WHERE ${rootsWhere}
-        AND (rowid % ?) = 0
+      FROM roots
+      WHERE (rootRowId % ?) = 0
       LIMIT ?`,
   }),
+  // Single-pass stats over canonical roots. The roots filter (time window,
+  // equality/keyword/attribute/status filters and the any-span error EXISTS)
+  // is pushed into `matching_roots` so only matching root spans are read and
+  // no JSON is parsed here. Each trace is looked up once via
+  // idx_traces_trace_aggregates instead of hash-joining every span in the
+  // table: PostgreSQL uses CROSS JOIN LATERAL per canonical root, SQLite
+  // aggregates the relevant traceIds in one `IN (SELECT traceId FROM roots)`
+  // pass. All spans of the trace feed avgSpanCount, nbErrors, avgDuration and
+  // the whole-trace duration; the canonical root supplies the group fields.
   TRACES_STATS: (rootsWhere: string, statusCodeVarIdx: number) => ({
     postgres: `
-      WITH roots AS MATERIALIZED (
-        SELECT "traceId", "name", "serviceName", "serviceVersion"
+      WITH matching_roots AS MATERIALIZED (
+        SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId"
         FROM traces
         WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT "traceId", "name", "serviceName", "serviceVersion"
+        FROM (
+          SELECT "traceId", "name", "serviceName", "serviceVersion", "startTime", "spanId",
+                 ROW_NUMBER() OVER (PARTITION BY "traceId" ORDER BY "startTime" ASC, "spanId" ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
       )
       SELECT r."name",
              r."serviceName",
              r."serviceVersion",
              COUNT(*)::int AS "traceCount",
-             AVG(t."spanCount")::float AS "avgSpanCount",
-             SUM(t."nbErrors")::int AS "nbErrors",
-             AVG(t."endTime" - t."startTime")::float AS "avgDuration"
-      FROM (
-        SELECT t."traceId",
-               COUNT(*)::int AS "spanCount",
+             AVG(a."spanCount")::float AS "avgSpanCount",
+             SUM(a."nbErrors")::int AS "nbErrors",
+             AVG(a."endTime" - a."startTime")::float AS "avgDuration"
+      FROM roots r
+      CROSS JOIN LATERAL (
+        SELECT COUNT(*)::int AS "spanCount",
                MIN(t."startTime") AS "startTime",
                MAX(t."endTime") AS "endTime",
-               COUNT(CASE WHEN t."statusCode" = $${statusCodeVarIdx} THEN 1 END)::int AS "nbErrors"
+               SUM(CASE WHEN t."statusCode" = $${statusCodeVarIdx} THEN 1 ELSE 0 END)::int AS "nbErrors"
         FROM traces t
-        JOIN roots r ON r."traceId" = t."traceId"
-        GROUP BY t."traceId"
-      ) t
-      JOIN roots r ON r."traceId" = t."traceId"
+        WHERE t."traceId" = r."traceId"
+      ) a
       GROUP BY r."name", r."serviceName", r."serviceVersion"
       ORDER BY "traceCount" DESC`,
     sqlite: `
-      WITH roots AS MATERIALIZED (
-        SELECT traceId, name, serviceName, serviceVersion
+      WITH matching_roots AS MATERIALIZED (
+        SELECT traceId, name, serviceName, serviceVersion, startTime, spanId
         FROM traces
         WHERE ${rootsWhere}
+      ),
+      roots AS (
+        SELECT traceId, name, serviceName, serviceVersion
+        FROM (
+          SELECT traceId, name, serviceName, serviceVersion, startTime, spanId,
+                 ROW_NUMBER() OVER (PARTITION BY traceId ORDER BY startTime ASC, spanId ASC) AS rn
+          FROM matching_roots
+        ) ranked
+        WHERE rn = 1
+      ),
+      trace_totals AS (
+        SELECT t.traceId,
+               COUNT(*) AS spanCount,
+               MIN(t.startTime) AS startTime,
+               MAX(t.endTime) AS endTime,
+               SUM(CASE WHEN t.statusCode = ? THEN 1 ELSE 0 END) AS nbErrors
+        FROM traces t
+        WHERE t.traceId IN (SELECT traceId FROM roots)
+        GROUP BY t.traceId
       )
       SELECT r.name,
              r.serviceName,
              r.serviceVersion,
              COUNT(*) AS traceCount,
-             AVG(t.spanCount) AS avgSpanCount,
-             SUM(t.nbErrors) AS nbErrors,
-             AVG(t.endTime - t.startTime) AS avgDuration
-      FROM (
-        SELECT t.traceId,
-               COUNT(*) AS spanCount,
-               MIN(t.startTime) AS startTime,
-               MAX(t.endTime) AS endTime,
-               COUNT(CASE WHEN t.statusCode = ? THEN 1 END) AS nbErrors
-        FROM traces t
-        JOIN roots r ON r.traceId = t.traceId
-        GROUP BY t.traceId
-      ) t
-      JOIN roots r ON r.traceId = t.traceId
+             AVG(x.spanCount) AS avgSpanCount,
+             SUM(x.nbErrors) AS nbErrors,
+             AVG(x.endTime - x.startTime) AS avgDuration
+      FROM roots r
+      JOIN trace_totals x ON x.traceId = r.traceId
       GROUP BY r.name, r.serviceName, r.serviceVersion
       ORDER BY traceCount DESC`,
   }),

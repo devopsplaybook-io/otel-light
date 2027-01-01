@@ -120,6 +120,21 @@ export function SignalNormalizationTimeUnixNano(
   if (typeof value !== "string" && typeof value !== "number") {
     return { kind: "invalid" };
   }
+  if (typeof value === "string") {
+    // Compare pure integer strings exactly: Number() rounds values just above
+    // 9e18 down to 9e18, which would let an out-of-range timestamp through.
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const integer = BigInt(trimmed);
+      if (
+        integer <= 0n ||
+        integer > BigInt(SIGNAL_MAX_TIME_UNIX_NANO)
+      ) {
+        return { kind: "invalid" };
+      }
+      return { kind: "valid", value: Number(trimmed) };
+    }
+  }
   const time = typeof value === "number" ? value : Number(value);
   if (
     !Number.isInteger(time) ||
