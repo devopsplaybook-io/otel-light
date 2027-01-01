@@ -28,12 +28,14 @@ export function ScheduledJobOverlapWaitMinutes(): number {
   return overlapWaitMinutes;
 }
 
+export type ScheduledJobOutcome = "ran" | "skipped";
+
 export async function ScheduledJobRunExclusive(
   name: string,
   fn: () => Promise<void>,
   waitMinutes: number,
   pollMs = DEFAULT_POLL_MS,
-): Promise<void> {
+): Promise<ScheduledJobOutcome> {
   const waitMs = Math.max(Number(waitMinutes) || 0, 0) * 60_000;
   const deadline = Date.now() + waitMs;
   while (jobBusy) {
@@ -41,7 +43,7 @@ export async function ScheduledJobRunExclusive(
       logger.warn(
         `Scheduled job "${name}" skipped: another heavy job is still running`,
       );
-      return;
+      return "skipped";
     }
     const sleepMs = Math.min(pollMs, Math.max(deadline - Date.now(), 1));
     await new Promise((resolve) => setTimeout(resolve, sleepMs));
@@ -52,6 +54,7 @@ export async function ScheduledJobRunExclusive(
   } finally {
     jobBusy = false;
   }
+  return "ran";
 }
 
 // Random delay in [0, minutes[ after a cron fire, spreading jobs that share a

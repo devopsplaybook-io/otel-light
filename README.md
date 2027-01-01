@@ -261,18 +261,19 @@ When `LLM_API_KEY` is configured, OTel Light automatically generates a daily tel
 ### How it works
 
 1. **Statistics collection**: At the scheduled time, the server queries the database for the last N hours (configurable via `LLM_RECOMMENDATION_PERIOD_HOURS`, default 24h) and gathers:
-   - **Logs** — total count, error count, per-service breakdown with error rates, per-severity distribution, top error messages
-   - **Traces** — total count, traces with errors, per-service breakdown, HTTP status classes on root spans, and four trace-type rankings (count, errors, cumulative duration, average duration) with P50/P95/P99 durations from a bounded deterministic sample
+   - **Logs** — total count, error count (`ERROR` and `FATAL`), per-service breakdown with error rates, per-severity distribution, top error messages
+   - **Traces** — root-span count, traces with errors, per-service breakdown, HTTP status classes on root spans, and four trace-type rankings (count, errors, cumulative duration, average duration) with P50/P95/P99 durations from a bounded deterministic sample
    Telemetry-derived text is bounded and sanitized, and the whole data block is wrapped in `<untrusted_telemetry_data>` tags: the system prompt instructs the model to treat it strictly as data and ignore any instructions embedded in service names, trace names, log messages or attributes.
 2. **LLM analysis**: The collected statistics are sent to the configured LLM, which returns:
    - **Analysis** — overall system health assessment, notable patterns, anomalies, and trends
    - **Recommendations** — actionable, prioritized bullet points for improvement
-3. **Caching**: The result is stored in `<DATA_DIR>/recommendation.json` and displayed on the home page UI.
+3. **Caching**: The result is stored in `<DATA_DIR>/recommendation.json` and displayed on the home page UI. A failed LLM call or an empty response never overwrites the previous valid cache: the failure is logged server-side and only a sanitized outcome is stored in `<DATA_DIR>/recommendation-status.json`. Cached payloads are shape-validated (legacy failure-text files are rejected and regenerated).
 
 ### API
 
 - `GET /api/recommendation` — Returns the latest cached recommendation (analysis + recommendations + raw statistics). Requires both the `traces` and `logs` scopes because the payload includes log-derived statistics.
-- `POST /api/recommendation/regenerate` (admin) — Starts a serialized background regeneration and answers `202 { "started": true }` immediately instead of holding the request for the LLM timeout. Poll `GET /api/recommendation` until its `generatedAt` changes. Regenerations share the scheduled-job mutex, so they never run concurrently with each other or with scheduled runs.
+- `GET /api/recommendation/status` (admin) — Returns the last generation outcome (`status`: `idle`/`running`/`success`/`error`/`skipped`, timestamps and a sanitized `lastError`). Mutex skips and failures are recorded here instead of being silently lost.
+- `POST /api/recommendation/regenerate` (admin) — Starts a serialized background regeneration and answers `202 { "started": true }` immediately instead of holding the request for the LLM timeout; answers `503` when the LLM is not configured and `409` while a recommendation generation is already running. Poll `GET /api/recommendation` until its `generatedAt` changes and `GET /api/recommendation/status` for the outcome. Regenerations share the scheduled-job mutex, so they never run concurrently with each other or with scheduled runs.
 
 ### Frontend
 

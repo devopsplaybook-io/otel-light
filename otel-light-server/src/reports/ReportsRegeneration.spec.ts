@@ -33,6 +33,15 @@ jest.mock("./MostCalledTracesReport", () => ({
 jest.mock("./Recommendation", () => ({
   RecommendationGetCached: jest.fn(),
   RecommendationGenerate: jest.fn(),
+  RecommendationGetStatus: jest.fn(() => ({
+    status: "idle",
+    lastAttemptAt: null,
+    lastSuccessAt: null,
+    lastError: null,
+  })),
+  RecommendationIsConfigured: jest.fn(() => true),
+  RecommendationIsGenerating: jest.fn(() => false),
+  RecommendationMarkSkipped: jest.fn(async () => undefined),
 }));
 
 import { LongestTracesReportGenerate } from "./LongestTracesReport";
