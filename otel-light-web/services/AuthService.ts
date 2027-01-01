@@ -37,6 +37,15 @@ function decodeToken(token: string): JwtTokenInfo | null {
   }
 }
 
+function isTokenValid(info: JwtTokenInfo | null, nowMs: number): boolean {
+  return (
+    info !== null &&
+    typeof info.exp === "number" &&
+    Number.isFinite(info.exp) &&
+    info.exp * 1_000 > nowMs
+  );
+}
+
 export class AuthService {
   //
   public static isAuthenticated(): boolean {
@@ -60,32 +69,41 @@ export class AuthService {
     _cachedInfo = null;
   }
 
-  public static getToken(): string | null {
-    if (_cachedToken) return _cachedToken;
+  // Reconciles the cache with localStorage and validates expiry on every read:
+  // a logout or renewal in another tab is picked up, and an expired cached
+  // token is never handed out.
+  private static currentToken(): {
+    token: string;
+    info: JwtTokenInfo;
+  } | null {
     const storedKey = localStorage.getItem(AUTH_TOKEN_KEY);
-    if (storedKey) {
-      const info = decodeToken(storedKey);
-      if (info) {
-        _cachedToken = storedKey;
-        _cachedInfo = info;
-        return storedKey;
-      }
+    const nowMs = Date.now();
+    if (!storedKey) {
+      _cachedToken = null;
+      _cachedInfo = null;
+      return null;
     }
-    return null;
+    if (storedKey === _cachedToken && isTokenValid(_cachedInfo, nowMs)) {
+      return { token: storedKey, info: _cachedInfo as JwtTokenInfo };
+    }
+    const info = decodeToken(storedKey);
+    if (!info || !isTokenValid(info, nowMs)) {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      _cachedToken = null;
+      _cachedInfo = null;
+      return null;
+    }
+    _cachedToken = storedKey;
+    _cachedInfo = info;
+    return { token: storedKey, info };
+  }
+
+  public static getToken(): string | null {
+    return AuthService.currentToken()?.token ?? null;
   }
 
   public static getTokenInfo(): JwtTokenInfo | null {
-    if (_cachedInfo) return _cachedInfo;
-    const storedKey = localStorage.getItem(AUTH_TOKEN_KEY);
-    if (storedKey) {
-      const info = decodeToken(storedKey);
-      if (info) {
-        _cachedToken = storedKey;
-        _cachedInfo = info;
-      }
-      return info;
-    }
-    return null;
+    return AuthService.currentToken()?.info ?? null;
   }
 
   public static isAdmin(): boolean {

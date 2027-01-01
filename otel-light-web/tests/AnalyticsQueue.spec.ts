@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AnalyticsQueue } from "../services/AnalyticsQueue";
+import { AnalyticsQueue, analyticsFetch } from "../services/AnalyticsQueue";
 
 describe("AnalyticsQueue", () => {
   beforeEach(() => {
@@ -8,6 +8,7 @@ describe("AnalyticsQueue", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it("times out a hung request and releases the slot for the queue", async () => {
@@ -173,6 +174,91 @@ describe("AnalyticsQueue", () => {
 
     await expect(first).resolves.toBe("first");
     await expect(second).resolves.toBe("second");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects immediately when the caller signal is already aborted", async () => {
+    const queue = new AnalyticsQueue({ maxConcurrent: 1, timeoutMs: 1000 });
+    const controller = new AbortController();
+    controller.abort();
+    const requestFn = vi.fn(() => Promise.resolve("never"));
+
+    await expect(
+      queue.enqueue(requestFn, { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(requestFn).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("removes a queued request when the caller signal aborts before it starts", async () => {
+    const queue = new AnalyticsQueue({ maxConcurrent: 1, timeoutMs: 1000 });
+    let releaseBlocker: () => void = () => {};
+    const blocker = queue.enqueue(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseBlocker = resolve;
+        }),
+    );
+    await Promise.resolve();
+
+    const controller = new AbortController();
+    const abortedRequest = vi.fn(() => Promise.resolve("aborted"));
+    const second = queue.enqueue(abortedRequest, {
+      signal: controller.signal,
+    });
+    const third = queue.enqueue(() => Promise.resolve("third"));
+
+    controller.abort();
+    await expect(second).rejects.toMatchObject({ name: "AbortError" });
+
+    releaseBlocker();
+    await expect(blocker).resolves.toBeUndefined();
+    await expect(third).resolves.toBe("third");
+    expect(abortedRequest).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("aborts the active request and frees its slot when the caller signal fires", async () => {
+    const queue = new AnalyticsQueue({ maxConcurrent: 1, timeoutMs: 1000 });
+    const controller = new AbortController();
+    let capturedSignal: AbortSignal | null = null;
+    const first = queue.enqueue(
+      (signal) => {
+        capturedSignal = signal;
+        return new Promise(() => {});
+      },
+      { signal: controller.signal },
+    );
+    const second = queue.enqueue(() => Promise.resolve("second"));
+    await Promise.resolve();
+
+    controller.abort();
+
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    expect(capturedSignal).not.toBeNull();
+    expect(capturedSignal!.aborted).toBe(true);
+    await expect(second).resolves.toBe("second");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("forwards the caller signal through analyticsFetch and aborts the fetch", async () => {
+    let capturedSignal: AbortSignal | null = null;
+    vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+      capturedSignal = init.signal as AbortSignal;
+      return new Promise(() => {});
+    });
+    const controller = new AbortController();
+    const pending = analyticsFetch("/api/analytics/test", {
+      signal: controller.signal,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(capturedSignal).not.toBeNull();
+    expect(capturedSignal!.aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

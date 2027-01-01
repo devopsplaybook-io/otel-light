@@ -161,8 +161,10 @@ export default {
           await AuthService.getAuthHeader(),
         );
         this.services = response.data.services || [];
-      } catch {
-        // silently ignore — dropdown will just be empty
+      } catch (err) {
+        // Keep the page usable, but surface the failure instead of leaving an
+        // unexplained empty service dropdown.
+        handleError(err);
       }
     },
     async fetchSettings() {

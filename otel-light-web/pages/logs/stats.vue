@@ -102,6 +102,7 @@ export default {
   async created() {
     if (!(await AuthenticationStore().ensureAuthenticated())) {
       useRouter().push({ path: "/settings/profile" });
+      return;
     }
   },
   beforeUnmount() {
@@ -233,6 +234,7 @@ export default {
       await this.aggregate();
     },
     async aggregate() {
+      if (!AuthService.isAuthenticated()) return;
       this.cancelInFlight();
       if (this.pendingRaf) {
         cancelAnimationFrame(this.pendingRaf);
@@ -277,6 +279,7 @@ export default {
           if (
             axios.isCancel?.(err) ||
             err?.name === "CanceledError" ||
+            err?.name === "AbortError" ||
             err?.code === "ERR_CANCELED"
           ) {
             return;

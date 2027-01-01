@@ -139,18 +139,24 @@ export default {
         ...this.traceSpans.map((span) => span.startTime),
       );
       const maxTime = Math.max(...this.traceSpans.map((span) => span.endTime));
+      const timeRange = maxTime - minTime;
       const spans = this.traceSpans.map((span) => ({ ...span }));
       spans.forEach((span) => {
-        span.startPercent = (
-          (100 * (span.startTime - minTime)) /
-          (maxTime - minTime)
-        ).toFixed(0);
-        span.endPercent = (
-          (100 * (span.endTime - minTime)) /
-          (maxTime - minTime)
-        ).toFixed(0);
-        if (span.endPercent === span.startPercent) {
-          span.endPercent = Number(span.endPercent) + 0.5;
+        if (timeRange > 0) {
+          span.startPercent = (
+            (100 * (span.startTime - minTime)) /
+            timeRange
+          ).toFixed(0);
+          span.endPercent = ((100 * (span.endTime - minTime)) / timeRange).toFixed(
+            0,
+          );
+          if (span.endPercent === span.startPercent) {
+            span.endPercent = Number(span.endPercent) + 0.5;
+          }
+        } else {
+          // Zero-width trace: avoid 0/0 percentages ("NaN").
+          span.startPercent = "0";
+          span.endPercent = "0";
         }
         span.durationText = getDurationText(span.endTime - span.startTime);
       });

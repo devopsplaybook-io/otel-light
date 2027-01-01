@@ -119,6 +119,9 @@ export default {
       oldestCursor: null,
       refreshIntervalId: null,
       refreshIntervalValue: RefreshIntervalService.get(),
+      filterGeneration: 0,
+      refreshing: false,
+      refreshToken: 0,
       traceSpans: {},
       traceLogs: {},
       traceErrors: {},
@@ -134,6 +137,7 @@ export default {
   async created() {
     if (!(await AuthenticationStore().ensureAuthenticated())) {
       useRouter().push({ path: "/settings/profile" });
+      return;
     }
     this.refreshIntervalValue = RefreshIntervalService.get();
   },
@@ -204,6 +208,9 @@ export default {
   methods: {
     onFilterChanged(filter) {
       this.filter.queryString = filter.queryString;
+      this.filterGeneration++;
+      this.refreshToken++;
+      this.refreshing = false;
       this.traces = [];
       this.hasMore = true;
       this.newestCursor = null;
@@ -257,24 +264,35 @@ export default {
       }
     },
     async fetchTraces() {
+      if (!AuthService.isAuthenticated()) return;
       if (this.isLoadingMore || !this.hasMore) return;
       this.isLoadingMore = true;
+      const generation = this.filterGeneration;
       const fetchTime = new Date();
       this.fetchTime = fetchTime;
+      // Capture the filter at request start so a filter change mid-flight
+      // cannot merge stale rows into the new list.
+      const queryString = this.filter.queryString || "";
+      const cursor = this.oldestCursor;
       // Keyset pagination: send the composite cursor of the oldest trace shown
       // instead of OFFSET. The first page has no cursor.
-      let qs = this.filter.queryString || "";
-      if (this.oldestCursor) {
-        qs = SignalQueryAdd(qs, "before", this.oldestCursor.time);
-        qs = SignalQueryAdd(qs, "beforeTraceId", this.oldestCursor.id);
+      let qs = queryString;
+      if (cursor) {
+        qs = SignalQueryAdd(qs, "before", cursor.time);
+        qs = SignalQueryAdd(qs, "beforeTraceId", cursor.id);
       }
       const url = `${SERVER_URL}/analytics/traces?${qs}`;
-      analyticsGet(url, await AuthService.getAuthHeader())
+      const authHeader = await AuthService.getAuthHeader();
+      if (generation !== this.filterGeneration) return;
+      analyticsGet(url, authHeader)
         .then(async (response) => {
-          if (fetchTime < this.fetchTime) {
+          if (generation !== this.filterGeneration) {
             return;
           }
           const newTraces = await UtilsDecompressJson(response.data.traces);
+          if (generation !== this.filterGeneration) {
+            return;
+          }
           if (newTraces && newTraces.length > 0) {
             for (const trace of newTraces) {
               trace.duration = trace.endTime - trace.startTime;
@@ -294,8 +312,16 @@ export default {
           }
           this.hasMore = response.data.hasMore === true;
         })
-        .catch(handleError)
+        .catch((err) => {
+          if (generation !== this.filterGeneration) {
+            return;
+          }
+          handleError(err);
+        })
         .finally(() => {
+          if (generation !== this.filterGeneration) {
+            return;
+          }
           this.isLoadingMore = false;
           this.loadedOnce = true;
         });
@@ -304,7 +330,12 @@ export default {
       return { time: trace.startTime, id: trace.traceId };
     },
     async fetchTracesRefresh() {
-      if (!this.newestCursor) return;
+      if (!AuthService.isAuthenticated()) return;
+      if (!this.newestCursor || this.refreshing) return;
+      const generation = this.filterGeneration;
+      const queryString = this.filter.queryString || "";
+      const refreshToken = ++this.refreshToken;
+      this.refreshing = true;
       try {
         // Refresh from the newest trace shown. The API returns up to PAGE_SIZE
         // records; while `hasMore` is true there are more recent records, so
@@ -316,7 +347,7 @@ export default {
         const batches = [];
         let hasMoreBatches = true;
         while (hasMoreBatches) {
-          let qs = this.filter.queryString || "";
+          let qs = queryString;
           qs = SignalQueryAdd(qs, "afterTime", refreshCursor.time);
           qs = SignalQueryAdd(qs, "afterTraceId", refreshCursor.id);
           if (upperBound) {
@@ -324,11 +355,12 @@ export default {
             qs = SignalQueryAdd(qs, "beforeTraceId", upperBound.id);
           }
           const url = `${SERVER_URL}/analytics/traces?${qs}`;
-          const response = await analyticsGet(
-            url,
-            await AuthService.getAuthHeader(),
-          );
+          const authHeader = await AuthService.getAuthHeader();
+          if (generation !== this.filterGeneration) return;
+          const response = await analyticsGet(url, authHeader);
+          if (generation !== this.filterGeneration) return;
           const batch = await UtilsDecompressJson(response.data.traces);
+          if (generation !== this.filterGeneration) return;
           if (!batch || batch.length === 0) {
             break;
           }
@@ -340,6 +372,7 @@ export default {
           upperBound = this.cursorOf(batch[batch.length - 1]);
           hasMoreBatches = response.data.hasMore === true;
         }
+        if (generation !== this.filterGeneration) return;
         if (batches.length > 0) {
           const seenIds = new Set(this.traces.map((trace) => trace.traceId));
           const newTraces = SignalDedupeById(
@@ -351,7 +384,13 @@ export default {
           this.newestCursor = newestCursor;
         }
       } catch (err) {
-        handleError(err);
+        if (generation === this.filterGeneration) {
+          handleError(err);
+        }
+      } finally {
+        if (this.refreshToken === refreshToken) {
+          this.refreshing = false;
+        }
       }
     },
     sortBy(key) {

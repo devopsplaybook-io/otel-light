@@ -261,6 +261,7 @@ import axios from "axios";
 import { SERVER_URL } from "~~/services/Config";
 import { AuthService } from "~~/services/AuthService";
 import { analyticsGet } from "~~/services/AnalyticsQueue";
+import { handleError } from "~~/services/EventBus";
 import { renderMarkdown } from "~~/services/Markdown";
 import { UtilsDecompressJson, UtilsRelativeTime } from "~~/services/Utils";
 import {
@@ -342,6 +343,13 @@ export default {
       this.refreshOverview();
     } else {
       useRouter().push({ path: "/settings/profile" });
+      return;
+    }
+  },
+  beforeUnmount() {
+    if (this._recommendationAbort) {
+      this._recommendationAbort.abort();
+      this._recommendationAbort = null;
     }
   },
   methods: {
@@ -490,6 +498,7 @@ export default {
       } catch (err) {
         this.recommendation = null;
         this.recommendationGeneratedAt = null;
+        handleError(err);
       }
     },
     recommendationTraceQuery(link) {
@@ -506,12 +515,17 @@ export default {
     async regenerateRecommendation() {
       this.regenerating = true;
       const previousGeneratedAt = this.recommendationGeneratedAt;
+      const controller = new AbortController();
+      this._recommendationAbort = controller;
       try {
         const url = `${SERVER_URL}/recommendation/regenerate`;
         const response = await axios.post(
           url,
           {},
-          await AuthService.getAuthHeader(),
+          {
+            ...(await AuthService.getAuthHeader()),
+            signal: controller.signal,
+          },
         );
         // A synchronous server (rolling deploy) answers 200 with the cached
         // recommendation; the asynchronous server answers 202 {started} and
@@ -520,22 +534,38 @@ export default {
           this.recommendation = response.data;
           this.recommendationGeneratedAt = response.data.generatedAt;
         } else {
-          await RecommendationAwaitRegeneration(async () => {
-            const poll = await axios.get(`${SERVER_URL}/recommendation`, {
-              ...(await this.authHeader()),
-              timeout: CELL_REQUEST_TIMEOUT_MS,
-            });
-            const generatedAt = poll.data?.generatedAt ?? null;
-            if (generatedAt && generatedAt !== previousGeneratedAt) {
-              this.recommendation = poll.data;
-              this.recommendationGeneratedAt = generatedAt;
-            }
-            return generatedAt;
-          }, previousGeneratedAt);
+          await RecommendationAwaitRegeneration(
+            async () => {
+              const poll = await axios.get(`${SERVER_URL}/recommendation`, {
+                ...(await this.authHeader()),
+                timeout: CELL_REQUEST_TIMEOUT_MS,
+                signal: controller.signal,
+              });
+              const generatedAt = poll.data?.generatedAt ?? null;
+              if (generatedAt && generatedAt !== previousGeneratedAt) {
+                this.recommendation = poll.data;
+                this.recommendationGeneratedAt = generatedAt;
+              }
+              return generatedAt;
+            },
+            previousGeneratedAt,
+            { signal: controller.signal },
+          );
         }
       } catch (err) {
-        // silently ignore
+        const aborted =
+          controller.signal.aborted ||
+          axios.isCancel?.(err) ||
+          err?.name === "AbortError" ||
+          err?.name === "CanceledError" ||
+          err?.code === "ERR_CANCELED";
+        if (!aborted) {
+          handleError(err);
+        }
       } finally {
+        if (this._recommendationAbort === controller) {
+          this._recommendationAbort = null;
+        }
         this.regenerating = false;
       }
     },

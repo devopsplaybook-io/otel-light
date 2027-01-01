@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("~~/services/AnalyticsQueue", () => ({ analyticsGet: vi.fn() }));
 vi.mock("~/services/Utils", () => ({ UtilsDecompressJson: vi.fn() }));
 
+import { createApp } from "vue";
 import Log from "../components/Log.vue";
 import { analyticsGet } from "~~/services/AnalyticsQueue";
 import { UtilsDecompressJson } from "~/services/Utils";
@@ -148,5 +149,109 @@ describe("Log open trace action", () => {
     Log.methods.openTracePage.call(context);
 
     expect(push).not.toHaveBeenCalled();
+  });
+
+  it("ignores non-string arguments such as a click event and uses the stored id", () => {
+    const push = vi.fn();
+    const context: any = { traceId: "trace-1", $router: { push } };
+
+    Log.methods.openTracePage.call(context, new MouseEvent("click"));
+
+    expect(push).toHaveBeenCalledWith("/traces/trace-1");
+  });
+
+  it("navigates to the trace page when the dialog Open trace button is clicked", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const push = vi.fn();
+    const app = createApp(Log, {
+      log: {
+        traceId: "trace/a&b",
+        spanId: null,
+        logText: "hello",
+        time: 1_000_000,
+      },
+    });
+    app.config.globalProperties.$router = { push };
+    const vm = app.mount(container) as any;
+    vm.traceId = "trace/a&b";
+    await vm.$nextTick();
+
+    const button = Array.from(container.querySelectorAll("button")).find(
+      (candidate) => candidate.textContent?.includes("Open trace"),
+    ) as HTMLButtonElement;
+    expect(button).toBeTruthy();
+    button.click();
+
+    expect(push).toHaveBeenCalledWith("/traces/trace%2Fa%26b");
+    app.unmount();
+    container.remove();
+  });
+
+  it("discards an earlier dialog fetch chain when another log is opened", async () => {
+    const deferred = () => {
+      let resolve: (value: unknown) => void = () => {};
+      const promise = new Promise((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const pending: Record<string, ReturnType<typeof deferred>> = {};
+    const deferredFor = (key: string) => {
+      pending[key] = pending[key] || deferred();
+      return pending[key];
+    };
+    mockedDecompress.mockImplementation(async (value: any) =>
+      value === "summary-old" ? [{ traceId: "old" }] : [{ traceId: "new" }],
+    );
+    mockedGet.mockImplementation((url: string) => {
+      if (url.startsWith("/api/analytics/traces?traceId=old")) {
+        return deferredFor("old-summary").promise as any;
+      }
+      if (url === "/api/analytics/traces/old/spans") {
+        return deferredFor("old-spans").promise as any;
+      }
+      if (url === "/api/analytics/traces/old/logs") {
+        return deferredFor("old-logs").promise as any;
+      }
+      if (url.startsWith("/api/analytics/traces?traceId=new")) {
+        return deferredFor("new-summary").promise as any;
+      }
+      if (url === "/api/analytics/traces/new/spans") {
+        return deferredFor("new-spans").promise as any;
+      }
+      return deferredFor("new-logs").promise as any;
+    });
+    const context: any = {
+      log: { traceId: "old", spanId: null, logText: "old", time: 1 },
+      $refs: { logDialog: { showModal: vi.fn(), close: vi.fn() } },
+      isShowDialog: false,
+      trace: null,
+      traceSpans: [],
+      traceLogs: [],
+      logSpanId: null,
+      traceId: null,
+      dialogRequestId: 0,
+    };
+
+    const firstChain = Log.methods.showLogDialog.call(context);
+    await vi.waitFor(() => expect(mockedGet).toHaveBeenCalledTimes(3));
+    context.log = { traceId: "new", spanId: "span-new", logText: "new", time: 2 };
+    const secondChain = Log.methods.showLogDialog.call(context);
+    await vi.waitFor(() => expect(mockedGet).toHaveBeenCalledTimes(6));
+
+    pending["new-summary"].resolve({ data: { traces: "summary-new" } });
+    pending["new-spans"].resolve({ data: { spans: [{ spanId: "span-new" }] } });
+    pending["new-logs"].resolve({ data: { logs: [{ spanId: "span-new", logText: "new log" }] } });
+    await secondChain;
+
+    pending["old-summary"].resolve({ data: { traces: "summary-old" } });
+    pending["old-spans"].resolve({ data: { spans: [{ spanId: "span-old" }] } });
+    pending["old-logs"].resolve({ data: { logs: [{ spanId: "span-old", logText: "old log" }] } });
+    await firstChain;
+
+    expect(context.trace).toEqual({ traceId: "new" });
+    expect(context.traceSpans).toEqual([{ spanId: "span-new" }]);
+    expect(context.traceLogs).toEqual([{ spanId: "span-new", logText: "new log" }]);
   });
 });

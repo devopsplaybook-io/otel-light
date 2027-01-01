@@ -75,7 +75,7 @@ const authenticationStore = AuthenticationStore();
 
 <script>
 import { AuthService } from "~~/services/AuthService";
-import { EventBus, EventTypes } from "~~/services/EventBus";
+import { ExpireSessionIfActive } from "~~/services/AuthInterceptor";
 import {
   SessionRenewalDelayMs,
   SessionRenewalIsAuthError,
@@ -144,12 +144,23 @@ export default {
         this.renewIfDue();
       }
     },
+    expireSession() {
+      this.clearRenewal();
+      ExpireSessionIfActive();
+      if (this.$route?.path !== "/settings/profile") {
+        this.$router.push("/settings/profile");
+      }
+    },
     renewIfDue() {
       if (!AuthenticationStore().isAuthenticated) {
         return;
       }
       const tokenInfo = AuthService.getTokenInfo();
-      if (tokenInfo && SessionRenewalIsDue(tokenInfo, Date.now())) {
+      if (!tokenInfo) {
+        this.expireSession();
+        return;
+      }
+      if (SessionRenewalIsDue(tokenInfo, Date.now())) {
         this.renewSession();
       } else {
         this.scheduleRenewal();
@@ -159,6 +170,7 @@ export default {
       this.clearRenewal();
       const tokenInfo = AuthService.getTokenInfo();
       if (!tokenInfo) {
+        this.expireSession();
         return;
       }
       const delay = delayMs ?? SessionRenewalDelayMs(tokenInfo, Date.now());
@@ -166,24 +178,25 @@ export default {
     },
     async renewSession() {
       this._renewTimer = null;
+      if (!AuthService.getToken()) {
+        this.expireSession();
+        return;
+      }
       try {
         await SessionRenewalRefresh();
         await AuthenticationStore().refreshFromToken();
         this.scheduleRenewal();
       } catch (error) {
         if (SessionRenewalIsAuthError(error)) {
-          AuthenticationStore().signOut();
-          EventBus.emit(EventTypes.ALERT_MESSAGE, {
-            type: "error",
-            text: "Your session has expired. Please sign in again.",
-          });
-          this.$router.push("/settings/profile");
+          this.expireSession();
           return;
         }
-        // Transient failure: retry while the current token is still valid.
-        const tokenInfo = AuthService.getTokenInfo();
-        if (tokenInfo && tokenInfo.exp * 1_000 > Date.now()) {
+        // Transient failure: retry while the current token is still valid;
+        // once it has expired the session is not usable anymore.
+        if (AuthService.getTokenInfo()) {
           this.scheduleRenewal(RENEWAL_RETRY_DELAY_MS);
+        } else {
+          this.expireSession();
         }
       }
     },

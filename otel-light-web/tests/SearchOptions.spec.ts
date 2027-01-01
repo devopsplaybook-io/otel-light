@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("~~/services/AnalyticsQueue", () => ({
-  analyticsFetch: vi.fn().mockResolvedValue({ ok: false }),
+  analyticsFetch: vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ services: [], serviceVersions: [] }),
+  }),
 }));
 
 vi.mock("~~/services/SavedViewsService", () => ({
@@ -17,29 +20,57 @@ import { createApp, h, ref } from "vue";
 import { createPinia, setActivePinia } from "pinia";
 import SearchOptions from "../components/SearchOptions.vue";
 import { AuthService } from "~~/services/AuthService";
+import { ServicesStore } from "~~/stores/ServicesStore";
 import { SavedViewsService } from "~~/services/SavedViewsService";
 import { EventBus, EventTypes } from "~~/services/EventBus";
 
 const mountedApps: Array<{ app: any; container: HTMLElement }> = [];
 
-function mountOptions(query: Record<string, string>) {
+function makeToken(): string {
+  const encode = (payload: any) =>
+    Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return [
+    encode({ alg: "none", typ: "JWT" }),
+    encode({
+      userId: "user-1",
+      userName: "alice",
+      role: "admin",
+      scopes: ["traces", "metrics", "logs"],
+      exp: Math.floor(Date.now() / 1000) + 3_600,
+    }),
+    "signature",
+  ].join(".");
+}
+
+function mountOptions(
+  query: Record<string, string>,
+  path: string = "/traces",
+) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const onFilterChanged = vi.fn();
   const replace = vi.fn().mockResolvedValue(undefined);
   const page = ref<any>(null);
+  const route: any = { path, query };
   const app = createApp({
     render: () =>
       h(SearchOptions, { type: "traces", onFilterChanged, ref: page }),
   });
-  app.config.globalProperties.$route = { query };
+  app.config.globalProperties.$route = route;
   app.config.globalProperties.$router = { replace };
   const pinia = createPinia();
   app.use(pinia);
   setActivePinia(pinia);
   app.mount(container);
-  mountedApps.push({ app, container });
-  return { container, onFilterChanged, replace, vm: page };
+  const entry = { app, container };
+  mountedApps.push(entry);
+  const unmount = () => {
+    const index = mountedApps.indexOf(entry);
+    if (index !== -1) mountedApps.splice(index, 1);
+    app.unmount();
+    container.remove();
+  };
+  return { container, onFilterChanged, replace, vm: page, route, unmount };
 }
 
 function emittedQuery(onFilterChanged: any, call = -1) {
@@ -51,6 +82,7 @@ function emittedQuery(onFilterChanged: any, call = -1) {
 describe("SearchOptions name round-trip", () => {
   beforeEach(() => {
     localStorage.clear();
+    AuthService.saveToken(makeToken());
     vi.clearAllMocks();
   });
 
@@ -147,4 +179,61 @@ describe("SearchOptions name round-trip", () => {
       authSpy.mockRestore();
     }
   });
-});
+
+  it("does not emit the initial filter change when unauthenticated", () => {
+    AuthService.removeToken();
+    localStorage.clear();
+    const { onFilterChanged, replace } = mountOptions({ from: "3600" });
+
+    expect(onFilterChanged).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("clears a pending debounce on unmount instead of updating the next route", () => {
+    vi.useFakeTimers();
+    const { container, onFilterChanged, replace, unmount } = mountOptions({
+      from: "3600",
+    });
+    const before = onFilterChanged.mock.calls.length;
+    const replaceBefore = replace.mock.calls.length;
+    const input = container.querySelector('input[type="search"]') as HTMLInputElement;
+    input.value = "next";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    unmount();
+    vi.advanceTimersByTime(600);
+
+    expect(onFilterChanged.mock.calls.length).toBe(before);
+    expect(replace.mock.calls.length).toBe(replaceBefore);
+  });
+
+  it("never rewrites another route's query after navigation starts", () => {
+    vi.useFakeTimers();
+    const { container, onFilterChanged, replace, route } = mountOptions({
+      from: "3600",
+    });
+    const before = onFilterChanged.mock.calls.length;
+    const replaceBefore = replace.mock.calls.length;
+    const input = container.querySelector('input[type="search"]') as HTMLInputElement;
+    input.value = "next";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    route.path = "/logs";
+    vi.advanceTimersByTime(600);
+
+    expect(onFilterChanged.mock.calls.length).toBe(before);
+    expect(replace.mock.calls.length).toBe(replaceBefore);
+  });
+
+
+
+  it("stops the services auto-refresh on unmount", () => {
+    const { unmount } = mountOptions({ from: "3600" });
+    const store = ServicesStore();
+
+    expect(store._intervalId).not.toBeNull();
+    unmount();
+
+    expect(store._intervalId).toBeNull();
+    expect(store._visibilityHandler).toBeNull();
+  });});

@@ -188,7 +188,6 @@ export default {
       useRouter().push({ path: "/settings/profile" });
       return;
     }
-    this.fetchTraces();
   },
   computed: {
     groupedTraces() {
@@ -238,6 +237,7 @@ export default {
       }
     },
     async fetchTraces() {
+      if (!AuthService.isAuthenticated()) return;
       const fetchTime = new Date();
       this.fetchTime = fetchTime;
       this.error = null;

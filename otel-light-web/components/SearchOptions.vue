@@ -266,7 +266,6 @@ export default {
   },
   setup() {
     const servicesStore = ServicesStore();
-    servicesStore.startAutoRefresh();
     return { servicesStore };
   },
   data() {
@@ -312,6 +311,8 @@ export default {
     },
   },
   created() {
+    this._routePath = this.$route?.path;
+    this._debounceTimer = null;
     const query = this.$route.query;
     const state = SearchQueryFromRouteQuery(query, this.type);
     this.keywords = state.keywords;
@@ -326,25 +327,26 @@ export default {
     this.durationMin = state.durationMin;
     this.durationMax = state.durationMax;
     this.attributes = state.attributes;
-    this.emitFilterChanged = this._debounce(
-      this.emitFilterChangedRaw.bind(this),
-      500,
-    );
-    this.emitFilterChangedRaw();
+    // Unauthenticated pages redirect in their own created() hook: do not emit
+    // an initial filter change that would fire an unauthenticated request.
+    if (AuthService.isAuthenticated()) {
+      this.emitFilterChangedRaw();
+    }
   },
   async mounted() {
+    this.servicesStore.startAutoRefresh();
     await this.loadSavedViews();
   },
+  beforeUnmount() {
+    this.clearDebounceTimer();
+    this.servicesStore.stopAutoRefresh();
+  },
   methods: {
-    _debounce(fn, delay) {
-      let timer = null;
-      return function (...args) {
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(() => {
-          fn(...args);
-          timer = null;
-        }, delay);
-      };
+    clearDebounceTimer() {
+      if (this._debounceTimer) {
+        clearTimeout(this._debounceTimer);
+        this._debounceTimer = null;
+      }
     },
     onServiceNameChange() {
       this.serviceVersion = "";
@@ -395,6 +397,13 @@ export default {
       };
     },
     emitFilterChangedRaw() {
+      if (
+        this._routePath !== undefined &&
+        this.$route?.path !== this._routePath
+      ) {
+        // The component is navigating away: never rewrite another route's URL.
+        return;
+      }
       const state = this.currentState();
       const params = SearchQueryToParams(state, this.type);
       const queryString = params.toString();
@@ -404,7 +413,11 @@ export default {
       this.$emit("filterChanged", { queryString });
     },
     emitFilterChanged() {
-      // Placeholder, replaced in created() with debounced version
+      this.clearDebounceTimer();
+      this._debounceTimer = setTimeout(() => {
+        this._debounceTimer = null;
+        this.emitFilterChangedRaw();
+      }, 500);
     },
     async loadSavedViews() {
       if (this.type === "metrics" || !AuthService.isAuthenticated()) {

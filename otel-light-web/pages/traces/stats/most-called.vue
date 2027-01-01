@@ -48,6 +48,7 @@ export default {
   },
   methods: {
     async fetchReport() {
+      if (!AuthService.isAuthenticated()) return;
       try {
         const response = await axios.get(
           `${SERVER_URL}/reports/most-called-traces`,

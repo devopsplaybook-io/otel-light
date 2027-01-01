@@ -8,6 +8,7 @@ vi.mock("~/components/SearchOptions.vue", () => ({
 import { createApp } from "vue";
 import AggregatedPage from "../pages/traces/stats/aggregated.vue";
 import { analyticsGet } from "~~/services/AnalyticsQueue";
+import { AuthService } from "../services/AuthService";
 import {
   TRACES_AGGREGATED_DEFAULT_SORT,
   TracesAggregatedSort,
@@ -92,6 +93,9 @@ function mountPage() {
   };
   const vm = app.mount(container) as any;
   mountedApps.push({ app, container });
+  // SearchOptions emits the initial filter change in the real app; the stub
+  // does not, so trigger it the same way.
+  vm.onFilterChanged({ queryString: "keywords=cart&from=3600&to=0" });
   return { container, vm, push };
 }
 
@@ -115,6 +119,7 @@ describe("Aggregated traces page", () => {
     vi.clearAllMocks();
     localStorage.clear();
     vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(AuthService, "isAuthenticated").mockReturnValue(true);
     (globalThis as any).AuthenticationStore = () => authStore;
     (globalThis as any).useRouter = () => ({ push: vi.fn() });
   });
