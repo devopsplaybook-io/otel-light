@@ -5,6 +5,7 @@ import { Settings } from "../model/Settings";
 import { OTelLogger, OTelTracer } from "../OTelContext";
 import {
   AlertNotificationItem,
+  AlertNotificationResult,
   NotificationIsEnabled,
   NotificationSendAlertGroup,
   NotificationSendRecoveryGroup,
@@ -24,7 +25,11 @@ import {
   AlertSeverity,
   AlertSignalType,
 } from "./AlertRules";
-import { AlertEvaluationResult, AlertRuleEvaluate } from "./AlertEvaluators";
+import {
+  AlertEvaluationResult,
+  AlertMetricPointsCache,
+  AlertRuleEvaluate,
+} from "./AlertEvaluators";
 import {
   AlertEventInput,
   AlertHistoryInsert,
@@ -157,6 +162,7 @@ export async function ErrorAlertsGetStatus(): Promise<ErrorAlertsStatus> {
 // Private Functions
 
 interface AlertEngineNotificationItem {
+  ruleId: string;
   rule: AlertRule;
   state: AlertRuleState;
   result: AlertEvaluationResult;
@@ -180,10 +186,22 @@ async function ErrorAlertsRun(span: Span): Promise<void> {
   const nextStates = new Map<string, AlertRuleState>();
   const currentIds = new Set<string>();
   const notifications: AlertEngineNotificationGroup[] = [];
+  const metricCache: AlertMetricPointsCache = new Map();
+  const ruleIds = ErrorAlertsRuleIds(rawRules);
 
   for (let idx = 0; idx < rawRules.length; idx++) {
     const raw = rawRules[idx];
-    const ruleId = ErrorAlertsRuleId(raw, idx);
+    const ruleId = ruleIds[idx];
+    const rule = AlertRuleNormalize(raw);
+    if (rule.enabled === false) {
+      // Disabled rules are intentionally not validated, evaluated or kept:
+      // absent from currentIds they are pruned with their state/outcome.
+      continue;
+    }
+    if (currentIds.has(ruleId)) {
+      logger.warn(`Error alerts: skipping duplicate rule id "${ruleId}"`, span);
+      continue;
+    }
     currentIds.add(ruleId);
     const previous =
       previousStates.get(ruleId) ||
@@ -213,11 +231,6 @@ async function ErrorAlertsRun(span: Span): Promise<void> {
       }
       continue;
     }
-    const rule = AlertRuleNormalize(raw);
-    if (rule.enabled === false) {
-      // Disabled rules are intentionally not evaluated and keep no outcome.
-      continue;
-    }
     await ErrorAlertsEvaluateRule(span, {
       rule,
       ruleId,
@@ -226,6 +239,7 @@ async function ErrorAlertsRun(span: Span): Promise<void> {
       nowMs,
       nowIso,
       notificationsEnabled,
+      metricCache,
       nextStates,
       notifications,
     });
@@ -251,6 +265,7 @@ interface ErrorAlertsEvaluateRuleContext {
   nowMs: number;
   nowIso: string;
   notificationsEnabled: boolean;
+  metricCache: AlertMetricPointsCache;
   nextStates: Map<string, AlertRuleState>;
   notifications: AlertEngineNotificationGroup[];
 }
@@ -267,12 +282,13 @@ async function ErrorAlertsEvaluateRule(
     nowMs,
     nowIso,
     notificationsEnabled,
+    metricCache,
     nextStates,
     notifications,
   } = context;
   let result: AlertEvaluationResult;
   try {
-    result = await AlertRuleEvaluate(span, rule, nowMs);
+    result = await AlertRuleEvaluate(span, rule, nowMs, metricCache);
   } catch (err) {
     const error = err?.message || String(err);
     const state = ErrorAlertsErrorState(
@@ -283,11 +299,13 @@ async function ErrorAlertsEvaluateRule(
     );
     nextStates.set(ruleId, state);
     await ErrorAlertsOutcomeSet(span, ruleId, ErrorAlertsOutcomeOf(state));
-    await AlertHistoryInsert(
-      ErrorAlertsEventForRule(rule, ruleId, "error", `Evaluation failed: ${error}`, nowIso, {
-        error,
-      }),
-    );
+    if (!previous || previous.lastError !== error) {
+      await AlertHistoryInsert(
+        ErrorAlertsEventForRule(rule, ruleId, "error", `Evaluation failed: ${error}`, nowIso, {
+          error,
+        }),
+      );
+    }
     return;
   }
 
@@ -352,6 +370,7 @@ async function ErrorAlertsEvaluateRule(
         state.lastError = "notifications disabled";
       } else {
         ErrorAlertsAddNotification(notifications, "breach", serviceLabel, {
+          ruleId,
           rule,
           state,
           result,
@@ -359,22 +378,29 @@ async function ErrorAlertsEvaluateRule(
       }
     }
   } else if (wasBreached) {
-    // Episode ended: always record the resolution, notify when the episode
-    // had been notified and recovery notifications are enabled.
-    await AlertHistoryInsert(
-      ErrorAlertsEventForRule(
-        rule,
-        ruleId,
-        "resolved",
-        `Condition cleared: ${result.message}`,
-        nowIso,
-        { result },
-      ),
-    );
+    // Episode ended: notify when the episode had been notified and recovery
+    // notifications are enabled; the recovery send records the resolved event.
     const recoveryWanted =
       rule.notifyOnRecovery !== false && wasNotified && notificationsEnabled;
-    if (recoveryWanted) {
-      if (muted) {
+    if (recoveryWanted && !muted) {
+      ErrorAlertsAddNotification(notifications, "recovery", serviceLabel, {
+        ruleId,
+        rule,
+        state,
+        result,
+      });
+    } else {
+      await AlertHistoryInsert(
+        ErrorAlertsEventForRule(
+          rule,
+          ruleId,
+          "resolved",
+          `Condition cleared: ${result.message}`,
+          nowIso,
+          { result },
+        ),
+      );
+      if (recoveryWanted && muted) {
         await AlertHistoryInsert(
           ErrorAlertsEventForRule(
             rule,
@@ -385,12 +411,6 @@ async function ErrorAlertsEvaluateRule(
             { result },
           ),
         );
-      } else {
-        ErrorAlertsAddNotification(notifications, "recovery", serviceLabel, {
-          rule,
-          state,
-          result,
-        });
       }
     }
   }
@@ -434,6 +454,7 @@ async function ErrorAlertsSendNotifications(
   span: Span,
   notifications: AlertEngineNotificationGroup[],
 ): Promise<void> {
+  let sentGroups = 0;
   for (const group of notifications) {
     const items: AlertNotificationItem[] = group.items.map((item) => ({
       message:
@@ -442,10 +463,21 @@ async function ErrorAlertsSendNotifications(
           : item.result.message,
       severity: item.rule.severity,
     }));
-    const outcome =
-      group.kind === "recovery"
-        ? await NotificationSendRecoveryGroup(group.label, items)
-        : await NotificationSendAlertGroup(group.label, items);
+    let outcome: AlertNotificationResult;
+    try {
+      outcome =
+        group.kind === "recovery"
+          ? await NotificationSendRecoveryGroup(group.label, items)
+          : await NotificationSendAlertGroup(group.label, items);
+    } catch (err) {
+      outcome = {
+        sent: false,
+        error: err?.message || String(err),
+      };
+    }
+    if (outcome.sent) {
+      sentGroups++;
+    }
     for (const item of group.items) {
       if (outcome.sent) {
         const nowIso = new Date().toISOString();
@@ -457,9 +489,20 @@ async function ErrorAlertsSendNotifications(
           await AlertHistoryInsert(
             ErrorAlertsEventForRule(
               item.rule,
-              item.rule.id,
+              item.ruleId,
               "notified",
               item.result.message,
+              nowIso,
+              { result: item.result, notifiedAt: nowIso },
+            ),
+          );
+        } else {
+          await AlertHistoryInsert(
+            ErrorAlertsEventForRule(
+              item.rule,
+              item.ruleId,
+              "resolved",
+              `Condition cleared: ${item.result.message}`,
               nowIso,
               { result: item.result, notifiedAt: nowIso },
             ),
@@ -468,24 +511,56 @@ async function ErrorAlertsSendNotifications(
       } else {
         const error = outcome.error || "notification send failed";
         item.state.lastError = error;
-        await AlertHistoryInsert(
-          ErrorAlertsEventForRule(
-            item.rule,
-            item.rule.id,
-            "error",
-            item.result.message,
-            new Date().toISOString(),
-            { result: item.result, error },
-          ),
-        );
+        const nowIso = new Date().toISOString();
+        if (group.kind === "recovery") {
+          await AlertHistoryInsert(
+            ErrorAlertsEventForRule(
+              item.rule,
+              item.ruleId,
+              "resolved",
+              `Condition cleared: ${item.result.message}`,
+              nowIso,
+              { result: item.result },
+            ),
+          );
+          await AlertHistoryInsert(
+            ErrorAlertsEventForRule(
+              item.rule,
+              item.ruleId,
+              "error",
+              `Recovery notification failed: ${item.result.message}`,
+              nowIso,
+              { result: item.result, error },
+            ),
+          );
+        } else {
+          await AlertHistoryInsert(
+            ErrorAlertsEventForRule(
+              item.rule,
+              item.ruleId,
+              "error",
+              item.result.message,
+              nowIso,
+              { result: item.result, error },
+            ),
+          );
+        }
       }
     }
   }
   if (notifications.length > 0) {
-    logger.info(
-      `Error alerts: sent ${notifications.length} notification group(s)`,
-      span,
-    );
+    if (sentGroups > 0) {
+      logger.info(
+        `Error alerts: sent ${sentGroups} of ${notifications.length} notification group(s)`,
+        span,
+      );
+    }
+    if (sentGroups < notifications.length) {
+      logger.warn(
+        `Error alerts: ${notifications.length - sentGroups} of ${notifications.length} notification group(s) failed to send`,
+        span,
+      );
+    }
   }
 }
 
@@ -500,10 +575,10 @@ function ErrorAlertsErrorState(
     ruleType,
     value: null,
     threshold: null,
-    breached: false,
-    notified: false,
-    notifiedAt: null,
-    breachStartedAt: null,
+    breached: previous?.breached === true,
+    notified: previous?.notified === true,
+    notifiedAt: previous?.notifiedAt ?? null,
+    breachStartedAt: previous?.breachStartedAt ?? null,
     lastNotifiedAt: previous?.lastNotifiedAt || null,
     lastError: error,
     suppressed: false,
@@ -641,14 +716,41 @@ function ErrorAlertsRawRules(content: unknown): unknown[] {
   return Array.isArray(rules) ? rules : [];
 }
 
-function ErrorAlertsRuleId(raw: unknown, idx: number): string {
-  if (raw && typeof raw === "object" && typeof (raw as { id?: unknown }).id === "string") {
-    const id = (raw as { id: string }).id.trim();
-    if (id) {
-      return id;
+function ErrorAlertsRuleIds(rawRules: unknown[]): string[] {
+  const used = new Set<string>();
+  for (const raw of rawRules) {
+    if (
+      raw &&
+      typeof raw === "object" &&
+      typeof (raw as { id?: unknown }).id === "string"
+    ) {
+      const id = (raw as { id: string }).id.trim();
+      if (id) {
+        used.add(id);
+      }
     }
   }
-  return `rule-${idx + 1}`;
+  return rawRules.map((raw, idx) => {
+    if (
+      raw &&
+      typeof raw === "object" &&
+      typeof (raw as { id?: unknown }).id === "string"
+    ) {
+      const id = (raw as { id: string }).id.trim();
+      if (id) {
+        return id;
+      }
+    }
+    const base = `rule-${idx + 1}`;
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate)) {
+      candidate = `${base}-${suffix}`;
+      suffix++;
+    }
+    used.add(candidate);
+    return candidate;
+  });
 }
 
 async function ErrorAlertsLoadStates(

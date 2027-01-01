@@ -223,9 +223,37 @@ describe("ValidateAlertRulesContent", () => {
   it("prefixes issues with the rule number", () => {
     expect(
       ValidateAlertRulesContent({
-        alertRules: [legacyRule(), legacyRule({ threshold: -1 })],
+        alertRules: [legacyRule(), legacyRule({ id: "legacy-2", threshold: -1 })],
       }),
     ).toEqual(["Rule 2: threshold must be a number >= 0"]);
+  });
+
+  it("rejects duplicate rule ids", () => {
+    expect(
+      ValidateAlertRulesContent({ alertRules: [legacyRule(), legacyRule()] }),
+    ).toEqual(['Rule 2: duplicate id "legacy-1"']);
+    expect(
+      ValidateAlertRulesContent({
+        alertRules: [legacyRule(), legacyRule({ id: " legacy-1 " })],
+      }),
+    ).toEqual(['Rule 2: duplicate id "legacy-1"']);
+  });
+
+  it("rejects duplicate maintenance window ids", () => {
+    const window = {
+      id: "w1",
+      ruleId: "",
+      serviceName: "",
+      start: "2026-11-19T00:00:00.000Z",
+      end: "2026-11-19T02:00:00.000Z",
+      enabled: true,
+    };
+    expect(
+      ValidateAlertRulesContent({
+        alertRules: [],
+        maintenanceWindows: [window, { ...window }],
+      }),
+    ).toEqual(['Maintenance window 2: duplicate id "w1"']);
   });
 
   it("validates maintenance windows", () => {

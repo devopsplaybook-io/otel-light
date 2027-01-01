@@ -2,6 +2,7 @@ import { ConfigBase } from "@devopsplaybook.io/common-utils";
 import * as fse from "fs-extra";
 import path from "path";
 import { OTelLogger } from "./OTelContext";
+import { ScheduledJobValidateCron } from "./ScheduledJobs";
 
 const logger = OTelLogger().createModuleLogger("config");
 
@@ -195,12 +196,30 @@ export class Config extends ConfigBase {
     // common-utils 2.x rejects reload() on an invalid numeric/boolean value,
     // so the key is restored in a finally block.
     const jwtKey = this.JWT_KEY;
+    const previousCrons = {
+      LLM_RECOMMENDATION_SCHEDULE_CRON: this.LLM_RECOMMENDATION_SCHEDULE_CRON,
+      STATIC_REPORT_SCHEDULE_CRON: this.STATIC_REPORT_SCHEDULE_CRON,
+      MOST_CALLED_TRACES_SCHEDULE_CRON: this.MOST_CALLED_TRACES_SCHEDULE_CRON,
+    };
     try {
       await super.reload((message: string) => logger.info(message));
     } finally {
       this.JWT_KEY = jwtKey;
     }
     this.warnIfDefaultJWTKey();
+
+    for (const field of [
+      "LLM_RECOMMENDATION_SCHEDULE_CRON",
+      "STATIC_REPORT_SCHEDULE_CRON",
+      "MOST_CALLED_TRACES_SCHEDULE_CRON",
+    ] as const) {
+      if (!ScheduledJobValidateCron(this[field])) {
+        logger.error(
+          `${field} "${this[field]}" is not a valid cron expression; keeping previous value "${previousCrons[field]}".`,
+        );
+        this[field] = previousCrons[field];
+      }
+    }
 
     const requestedBodyLimit = this.INGESTION_BODY_LIMIT_BYTES;
     this.INGESTION_BODY_LIMIT_BYTES = ConfigClampIngestionBodyLimit(

@@ -6,6 +6,7 @@ jest.mock("./OTelContext", () => {
     error: jest.fn(),
   };
   return {
+    __moduleLogger: moduleLogger,
     OTelLogger: () => ({ createModuleLogger: () => moduleLogger }),
   };
 });
@@ -13,9 +14,17 @@ jest.mock("./OTelContext", () => {
 import {
   ScheduledJobComputeJitterMs,
   ScheduledJobOverlapWaitMinutes,
+  ScheduledJobRegisterCron,
   ScheduledJobRunExclusive,
   ScheduledJobSetOverlapWaitMinutes,
+  ScheduledJobValidateCron,
 } from "./ScheduledJobs";
+
+const mockModuleLogger = (
+  jest.requireMock("./OTelContext") as {
+    __moduleLogger: { error: jest.Mock };
+  }
+).__moduleLogger;
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -87,6 +96,48 @@ describe("ScheduledJobComputeJitterMs", () => {  it("returns 0 when jitter is di
     const upper = ScheduledJobComputeJitterMs(5, () => 0.999999);
     expect(upper).toBeGreaterThan(0);
     expect(upper).toBeLessThan(300_000);
+  });
+});
+
+describe("ScheduledJobValidateCron", () => {
+  it("accepts a valid cron expression", () => {
+    expect(ScheduledJobValidateCron("20 0 * * *")).toBe(true);
+  });
+
+  it("rejects invalid and empty cron expressions", () => {
+    expect(ScheduledJobValidateCron("not a cron")).toBe(false);
+    expect(ScheduledJobValidateCron("")).toBe(false);
+    expect(ScheduledJobValidateCron("61 0 * * *")).toBe(false);
+  });
+});
+
+describe("ScheduledJobRegisterCron", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it("logs an error and returns null for an invalid cron expression", () => {
+    const run = jest.fn(async () => undefined);
+
+    const job = ScheduledJobRegisterCron("bad-job", "not a cron", 0, 0, run);
+
+    expect(job).toBeNull();
+    expect(mockModuleLogger.error).toHaveBeenCalledWith(
+      expect.stringContaining('Scheduled job "bad-job"'),
+    );
+    expect(mockModuleLogger.error).toHaveBeenCalledWith(
+      expect.stringContaining("not a cron"),
+    );
+  });
+
+  it("returns a registered job for a valid cron expression", () => {
+    const run = jest.fn(async () => undefined);
+
+    const job = ScheduledJobRegisterCron("good-job", "20 0 * * *", 0, 0, run);
+
+    expect(job).not.toBeNull();
+    job?.cancel();
+    expect(mockModuleLogger.error).not.toHaveBeenCalled();
   });
 });
 

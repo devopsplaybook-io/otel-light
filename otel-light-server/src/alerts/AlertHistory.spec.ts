@@ -38,6 +38,8 @@ import {
   AlertHistoryClampLimit,
   AlertHistoryInsert,
   AlertHistoryList,
+  AlertHistoryNormalizeFrom,
+  AlertHistoryNormalizeTo,
   AlertHistoryPrune,
 } from "./AlertHistory";
 
@@ -127,7 +129,51 @@ describe("AlertHistoryInsert", () => {
   });
 });
 
+describe("AlertHistory date normalization", () => {
+  it("normalizes date-only from to the start of the day UTC", () => {
+    expect(AlertHistoryNormalizeFrom("2026-11-01")).toBe(
+      "2026-11-01T00:00:00.000Z",
+    );
+  });
+
+  it("normalizes date-only to to the end of the day UTC", () => {
+    expect(AlertHistoryNormalizeTo("2026-11-20")).toBe(
+      "2026-11-20T23:59:59.999Z",
+    );
+  });
+
+  it("converts offset timestamps to UTC", () => {
+    expect(AlertHistoryNormalizeFrom("2026-11-20T02:00:00+02:00")).toBe(
+      "2026-11-20T00:00:00.000Z",
+    );
+    expect(AlertHistoryNormalizeTo("2026-11-20T02:00:00+02:00")).toBe(
+      "2026-11-20T00:00:00.000Z",
+    );
+  });
+
+  it("keeps zoned ISO timestamps unchanged", () => {
+    expect(AlertHistoryNormalizeFrom("2026-11-20T00:00:00.000Z")).toBe(
+      "2026-11-20T00:00:00.000Z",
+    );
+    expect(AlertHistoryNormalizeTo("2026-11-20T00:00:00.000Z")).toBe(
+      "2026-11-20T00:00:00.000Z",
+    );
+  });
+});
+
 describe("AlertHistoryList", () => {
+  it("normalizes date-only filters before querying", async () => {
+    queryMock.mockResolvedValue([]);
+
+    await AlertHistoryList({ from: "2026-11-01", to: "2026-11-20" });
+
+    const [, params] = queryMock.mock.calls[0].slice(1);
+    expect(params.slice(0, 2)).toEqual([
+      "2026-11-01T00:00:00.000Z",
+      "2026-11-20T23:59:59.999Z",
+    ]);
+  });
+
   it("maps rows and applies every filter", async () => {
     queryMock.mockResolvedValue([eventRow()]);
 

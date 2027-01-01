@@ -555,3 +555,63 @@ describe("Config session policy", () => {
     );
   });
 });
+
+describe("Config cron validation", () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "otel-light-config-"));
+    jest.clearAllMocks();
+    delete process.env.LLM_RECOMMENDATION_SCHEDULE_CRON;
+    delete process.env.STATIC_REPORT_SCHEDULE_CRON;
+    delete process.env.MOST_CALLED_TRACES_SCHEDULE_CRON;
+  });
+
+  afterEach(async () => {
+    delete process.env.LLM_RECOMMENDATION_SCHEDULE_CRON;
+    delete process.env.STATIC_REPORT_SCHEDULE_CRON;
+    delete process.env.MOST_CALLED_TRACES_SCHEDULE_CRON;
+    await fs.remove(tmpDir);
+  });
+
+  const newConfig = async (configContent?: object): Promise<Config> => {
+    const configFile = path.join(tmpDir, "config.json");
+    if (configContent) {
+      await fs.writeJson(configFile, configContent);
+    }
+    const config = new Config();
+    config.CONFIG_FILE = configFile;
+    return config;
+  };
+
+  it("keeps the previous values and logs an error for invalid cron expressions", async () => {
+    const config = await newConfig({
+      LLM_RECOMMENDATION_SCHEDULE_CRON: "not a cron",
+      STATIC_REPORT_SCHEDULE_CRON: "61 0 * * *",
+    });
+
+    await config.reload();
+
+    expect(config.LLM_RECOMMENDATION_SCHEDULE_CRON).toBe("20 0 * * *");
+    expect(config.STATIC_REPORT_SCHEDULE_CRON).toBe("40 0 * * *");
+    expect(mockModuleLogger.error).toHaveBeenCalledWith(
+      expect.stringContaining("LLM_RECOMMENDATION_SCHEDULE_CRON"),
+    );
+    expect(mockModuleLogger.error).toHaveBeenCalledWith(
+      expect.stringContaining("STATIC_REPORT_SCHEDULE_CRON"),
+    );
+  });
+
+  it("applies valid custom cron expressions", async () => {
+    const config = await newConfig({
+      LLM_RECOMMENDATION_SCHEDULE_CRON: "15 3 * * *",
+      MOST_CALLED_TRACES_SCHEDULE_CRON: "5 4 * * *",
+    });
+
+    await config.reload();
+
+    expect(config.LLM_RECOMMENDATION_SCHEDULE_CRON).toBe("15 3 * * *");
+    expect(config.MOST_CALLED_TRACES_SCHEDULE_CRON).toBe("5 4 * * *");
+    expect(mockModuleLogger.error).not.toHaveBeenCalled();
+  });
+});

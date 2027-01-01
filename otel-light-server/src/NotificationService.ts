@@ -54,9 +54,9 @@ export async function NotificationSendRecommendation(
   analysis: string,
   recommendations: string,
   perServiceLogs?: { serviceName: string; total: number; errors: number }[],
-): Promise<void> {
+): Promise<AlertNotificationResult> {
   if (!notificationClient || !notificationClient.isEnabled()) {
-    return;
+    return { sent: false, error: "notifications disabled" };
   }
 
   const title = `LLM Recommendation generated (${periodHours}h analysis)`;
@@ -71,9 +71,20 @@ export async function NotificationSendRecommendation(
     body += `\n\n## Daily error digest\n${digest}`;
   }
 
-  const response = await notificationClient.info(title, body, "otel-light");
-  if (response) {
-    logger.info("LLM recommendation notification sent successfully");
+  try {
+    const response = await notificationClient.info(title, body, "otel-light");
+    if (response) {
+      logger.info("LLM recommendation notification sent successfully");
+      return { sent: true };
+    }
+    logger.error(
+      "LLM recommendation notification failed: notification send failed",
+    );
+    return { sent: false, error: "notification send failed" };
+  } catch (err) {
+    const error = err?.message || String(err);
+    logger.error(`LLM recommendation notification failed: ${error}`, err);
+    return { sent: false, error };
   }
 }
 

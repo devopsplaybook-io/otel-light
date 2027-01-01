@@ -73,6 +73,18 @@ export function AlertHistoryClampLimit(limit: unknown): number {
   return Math.min(Math.max(Math.trunc(value), 1), ALERT_HISTORY_MAX_LIMIT);
 }
 
+export function AlertHistoryNormalizeFrom(value: string): string {
+  return new Date(Date.parse(value)).toISOString();
+}
+
+export function AlertHistoryNormalizeTo(value: string): string {
+  const trimmed = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return new Date(Date.parse(`${trimmed}T23:59:59.999Z`)).toISOString();
+  }
+  return new Date(Date.parse(value)).toISOString();
+}
+
 // Best-effort: history persistence must never break an evaluation.
 export async function AlertHistoryInsert(input: AlertEventInput): Promise<void> {
   const span = OTelTracer().startSpan("AlertHistoryInsert");
@@ -135,10 +147,10 @@ export async function AlertHistoryList(
       addFilter("status", "=", filters.status);
     }
     if (filters.from) {
-      addFilter("eventTime", ">=", filters.from);
+      addFilter("eventTime", ">=", AlertHistoryNormalizeFrom(filters.from));
     }
     if (filters.to) {
-      addFilter("eventTime", "<=", filters.to);
+      addFilter("eventTime", "<=", AlertHistoryNormalizeTo(filters.to));
     }
     const limit = AlertHistoryClampLimit(filters.limit);
     const offset = Math.max(Math.trunc(Number(filters.offset) || 0), 0);

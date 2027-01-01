@@ -146,7 +146,35 @@ describe("AlertRuleEvaluate metric-threshold", () => {
     const [sql, params] = queryMock.mock.calls[0].slice(1);
     expect(sql).toContain("FROM metrics");
     expect(sql).toContain("name = ?");
+    expect(sql).toContain("LIMIT 5000");
     expect(params.slice(2)).toEqual(["cpu.usage", "svc-a"]);
+  });
+
+  it("shares parsed metric rows across rules in the same evaluation cycle", async () => {
+    queryMock.mockResolvedValue([
+      metricRow([{ value: 30, offsetMs: 30_000 }]),
+      metricRow([{ value: 6, offsetMs: 60_000 }]),
+      metricRow([{ value: 9, offsetMs: 90_000 }]),
+    ]);
+    const cache = new Map();
+
+    const avg = await AlertRuleEvaluate(
+      span(),
+      metricRule({ aggregation: "avg", threshold: 15 }),
+      nowMs,
+      cache,
+    );
+    const max = await AlertRuleEvaluate(
+      span(),
+      metricRule({ aggregation: "max", threshold: 30 }),
+      nowMs,
+      cache,
+    );
+
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(avg.value).toBe(15);
+    expect(max.value).toBe(30);
+    expect(cache.size).toBe(1);
   });
 
   it("computes avg, max and min aggregations", async () => {
