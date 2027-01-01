@@ -112,7 +112,13 @@ function validateSignalCleanupRules(content: unknown): string[] {
     if (typeof r.pattern !== "string" || !r.pattern.trim()) {
       issues.push(`Rule ${n}: pattern must be a non-empty string`);
     }
-    if (r.serviceName !== undefined && (typeof r.serviceName !== "string" || !r.serviceName.trim())) {
+    // "" means "all services" (legacy rows and the UI omit the field);
+    // whitespace-only or non-string values are invalid.
+    if (
+      r.serviceName !== undefined &&
+      (typeof r.serviceName !== "string" ||
+        (r.serviceName !== "" && !r.serviceName.trim()))
+    ) {
       issues.push(`Rule ${n}: serviceName must be a non-empty string`);
     }
   });

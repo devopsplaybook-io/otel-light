@@ -2224,6 +2224,20 @@ describe("SQL-level integration (sqlite)", () => {
       });
       expect(res.statusCode).toBe(400);
       expect(res.json().error).toContain("serviceName");
+
+      res = await fastify.inject({
+        method: "PUT",
+        url: "/api/settings/signal-cleanup-rules",
+        payload: {
+          content: {
+            deleteRules: [
+              { signalType: "logs", periodHours: 1, pattern: "x", serviceName: "  " },
+            ],
+          },
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toContain("serviceName");
     });
 
     it("rejects a cleanup-rules PUT without deleteRules", async () => {
@@ -2241,6 +2255,8 @@ describe("SQL-level integration (sqlite)", () => {
         deleteRules: [
           { signalType: "logs", periodHours: 720, pattern: "noise-*" },
           { signalType: "traces", periodHours: 48, pattern: "health", serviceName: "svc-a" },
+          // Legacy "all services" rule with an empty serviceName must round-trip.
+          { signalType: "metrics", periodHours: 24, pattern: "all-*", serviceName: "" },
         ],
       };
       const putRes = await fastify.inject({
@@ -3666,6 +3682,134 @@ describe("SQL-level integration (sqlite)", () => {
       expect(secondTop?.p50DurationMs).toBe(firstTop?.p50DurationMs);
       expect(secondTop?.p95DurationMs).toBe(firstTop?.p95DurationMs);
       expect(secondTop?.p99DurationMs).toBe(firstTop?.p99DurationMs);
+    });
+
+    it("counts FATAL as error logs and root spans only for trace totals", async () => {
+      const extraStart = recStart + 10 * hourNs;
+      const extraEnd = extraStart + hourNs;
+      const rootAttributes = JSON.stringify([
+        { key: "http.status_code", value: { intValue: 500 } },
+      ]);
+      // Two root spans: one OK, one ERROR.
+      await insertTrace(
+        "rec-extra-1",
+        "rec-extra-root-1",
+        null,
+        "GET /extra",
+        extraStart + 1_000_000,
+        extraStart + 101_000_000,
+        0,
+        recService,
+        "1.0",
+        "",
+        rootAttributes,
+      );
+      await insertTrace(
+        "rec-extra-2",
+        "rec-extra-root-2",
+        null,
+        "GET /extra",
+        extraStart + 2_000_000,
+        extraStart + 302_000_000,
+        2,
+        recService,
+        "1.0",
+        "",
+        rootAttributes,
+      );
+      // Child spans must never inflate trace totals, rankings or services.
+      await insertTrace(
+        "rec-extra-2",
+        "rec-extra-child-1",
+        "rec-extra-root-2",
+        "child-op",
+        extraStart + 10_000_000,
+        extraStart + 20_000_000,
+        2,
+        recService,
+        "1.0",
+      );
+      await insertTrace(
+        "rec-extra-3",
+        "rec-extra-child-2",
+        "rec-extra-root-3",
+        "orphan-child",
+        extraStart + 30_000_000,
+        extraStart + 40_000_000,
+        2,
+        "ghost-child-svc",
+        "1.0",
+      );
+
+      await insertLog(
+        "rec-logs-svc",
+        "1.0",
+        "WARN",
+        extraStart + 1_000_000,
+        "warn message",
+        "rec-logs-svc 1.0 warn message",
+        "rec-log-warn",
+      );
+      await insertLog(
+        "rec-logs-svc",
+        "1.0",
+        "ERROR",
+        extraStart + 2_000_000,
+        "error message",
+        "rec-logs-svc 1.0 error message",
+        "rec-log-error",
+      );
+      await insertLog(
+        "rec-logs-svc",
+        "1.0",
+        "FATAL",
+        extraStart + 3_000_000,
+        "fatal message",
+        "rec-logs-svc 1.0 fatal message",
+        "rec-log-fatal",
+      );
+
+      const stats = await RecommendationCollectStats(
+        testSpan(),
+        extraStart,
+        extraEnd,
+        1,
+      );
+
+      expect(stats.logs.total).toBe(3);
+      expect(stats.logs.errors).toBe(2);
+      const logSvc = stats.logs.perService.find(
+        (entry) => entry.serviceName === "rec-logs-svc",
+      );
+      expect(logSvc?.errors).toBe(2);
+      expect(
+        stats.logs.topErrorMessages.map((entry) => entry.message).sort(),
+      ).toEqual(["error message", "fatal message"]);
+
+      expect(stats.traces.total).toBe(2);
+      expect(stats.traces.errorCount).toBe(1);
+      const traceSvc = stats.traces.perService.find(
+        (entry) => entry.serviceName === recService,
+      );
+      expect(traceSvc).toEqual({
+        serviceName: recService,
+        count: 2,
+        errorCount: 1,
+      });
+      expect(
+        stats.traces.perService.find(
+          (entry) => entry.serviceName === "ghost-child-svc",
+        ),
+      ).toBeUndefined();
+      const top = stats.traces.topByCount.find(
+        (entry) => entry.name === "GET /extra",
+      );
+      expect(top?.count).toBe(2);
+      expect(top?.errorCount).toBe(1);
+      expect(
+        stats.traces.topByCount.find((entry) => entry.name === "child-op"),
+      ).toBeUndefined();
+      expect(stats.services).not.toContain("ghost-child-svc");
     });
   });
 

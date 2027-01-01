@@ -60,8 +60,14 @@ describe("ScheduledJobRunExclusive", () => {
     await sleep(10); // let the first job acquire the mutex
 
     const skipped = jest.fn(async () => undefined);
-    await ScheduledJobRunExclusive("skipped-job", skipped, 0, 5);
+    const outcome = await ScheduledJobRunExclusive(
+      "skipped-job",
+      skipped,
+      0,
+      5,
+    );
 
+    expect(outcome).toBe("skipped");
     expect(skipped).not.toHaveBeenCalled();
     release?.();
     await first;
@@ -80,7 +86,9 @@ describe("ScheduledJobRunExclusive", () => {
     ).rejects.toThrow("boom");
 
     const next = jest.fn(async () => undefined);
-    await ScheduledJobRunExclusive("next-job", next, 0, 5);
+    await expect(
+      ScheduledJobRunExclusive("next-job", next, 0, 5),
+    ).resolves.toBe("ran");
     expect(next).toHaveBeenCalledTimes(1);
   });
 });

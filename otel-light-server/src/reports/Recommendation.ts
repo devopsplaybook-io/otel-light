@@ -16,7 +16,38 @@ import { DbUtilsNoTelemetryQuerySQL } from "../utils-std-ts/DbUtilsNoTelemetry";
 const logger = OTelLogger().createModuleLogger("Recommendation");
 
 let recommendationFilePath: string;
+let recommendationStatusFilePath: string;
 let config: Config;
+
+export type RecommendationGenerationState =
+  | "idle"
+  | "running"
+  | "success"
+  | "error"
+  | "skipped";
+
+export interface RecommendationStatus {
+  status: RecommendationGenerationState;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+}
+
+const RECOMMENDATION_STATUS_STATES: RecommendationGenerationState[] = [
+  "idle",
+  "running",
+  "success",
+  "error",
+  "skipped",
+];
+
+let recommendationStatus: RecommendationStatus = {
+  status: "idle",
+  lastAttemptAt: null,
+  lastSuccessAt: null,
+  lastError: null,
+};
+let generationInProgress = false;
 
 // ── Public Interface ──────────────────────────────────────────────────────────
 
@@ -25,47 +56,202 @@ export async function RecommendationInit(
   configIn: Config,
 ): Promise<void> {
   const span = OTelTracer().startSpan("RecommendationInit", context);
-  config = configIn;
-  recommendationFilePath = path.join(configIn.DATA_DIR, "recommendation.json");
-  logger.info(
-    `Recommendation storage initialized at: ${recommendationFilePath}`,
-  );
-
-  if (configIn.LLM_API_KEY) {
+  try {
+    config = configIn;
+    recommendationFilePath = path.join(configIn.DATA_DIR, "recommendation.json");
+    recommendationStatusFilePath = path.join(
+      configIn.DATA_DIR,
+      "recommendation-status.json",
+    );
+    generationInProgress = false;
+    await RecommendationLoadStatus();
     logger.info(
-      `Scheduling LLM recommendation: ${configIn.LLM_RECOMMENDATION_SCHEDULE_CRON}`,
+      `Recommendation storage initialized at: ${recommendationFilePath}`,
     );
-    ScheduledJobRegisterCron(
-      "llm-recommendation",
-      configIn.LLM_RECOMMENDATION_SCHEDULE_CRON,
-      configIn.SCHEDULED_JOB_JITTER_MINUTES,
-      configIn.SCHEDULED_JOB_OVERLAP_WAIT_MINUTES,
-      RecommendationGenerate,
-    );
-    // Generate on startup if no cached recommendation exists, after a short
-    // delay so recommendation and report generations do not all fire
-    // concurrently right after a restart.
-    const cached = await RecommendationGetCached();
-    if (!cached) {
-      const delayMinutes = Math.max(
-        Number(configIn.LLM_RECOMMENDATION_STARTUP_DELAY_MINUTES) || 0,
-        0,
-      );
+
+    if (configIn.LLM_API_KEY) {
       logger.info(
-        `No valid cached recommendation found, scheduling initial generation in ${delayMinutes} minute(s)`,
+        `Scheduling LLM recommendation: ${configIn.LLM_RECOMMENDATION_SCHEDULE_CRON}`,
       );
-      ScheduledJobRunDelayed(
+      ScheduledJobRegisterCron(
         "llm-recommendation",
-        delayMinutes * 60 * 1000,
-        0,
+        configIn.LLM_RECOMMENDATION_SCHEDULE_CRON,
+        configIn.SCHEDULED_JOB_JITTER_MINUTES,
         configIn.SCHEDULED_JOB_OVERLAP_WAIT_MINUTES,
         RecommendationGenerate,
       );
+      // Generate on startup if no valid cached recommendation exists, after a
+      // short delay so recommendation and report generations do not all fire
+      // concurrently right after a restart.
+      const cached = await RecommendationGetCached();
+      if (!cached) {
+        const delayMinutes = Math.max(
+          Number(configIn.LLM_RECOMMENDATION_STARTUP_DELAY_MINUTES) || 0,
+          0,
+        );
+        logger.info(
+          `No valid cached recommendation found, scheduling initial generation in ${delayMinutes} minute(s)`,
+        );
+        ScheduledJobRunDelayed(
+          "llm-recommendation",
+          delayMinutes * 60 * 1000,
+          0,
+          configIn.SCHEDULED_JOB_OVERLAP_WAIT_MINUTES,
+          RecommendationGenerate,
+        );
+      }
+    } else {
+      logger.info("LLM not configured; recommendation feature disabled");
     }
-  } else {
-    logger.info("LLM not configured; recommendation feature disabled");
+  } finally {
+    span.end();
   }
-  span.end();
+}
+
+async function RecommendationLoadStatus(): Promise<void> {
+  recommendationStatus = {
+    status: "idle",
+    lastAttemptAt: null,
+    lastSuccessAt: null,
+    lastError: null,
+  };
+  if (!recommendationStatusFilePath) return;
+  try {
+    if (!(await fs.pathExists(recommendationStatusFilePath))) return;
+    const stored = await fs.readJson(recommendationStatusFilePath);
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+      return;
+    }
+    const rawStatus = stored.status;
+    const status: RecommendationGenerationState =
+      RECOMMENDATION_STATUS_STATES.includes(rawStatus) ? rawStatus : "idle";
+    recommendationStatus = {
+      // A run interrupted by a restart is no longer running.
+      status: status === "running" ? "idle" : status,
+      lastAttemptAt:
+        typeof stored.lastAttemptAt === "string" ? stored.lastAttemptAt : null,
+      lastSuccessAt:
+        typeof stored.lastSuccessAt === "string" ? stored.lastSuccessAt : null,
+      lastError: typeof stored.lastError === "string" ? stored.lastError : null,
+    };
+  } catch (error) {
+    logger.warn(
+      `Failed to read recommendation status: ${error?.message || error}`,
+    );
+  }
+}
+
+async function RecommendationPersistStatus(): Promise<void> {
+  if (!recommendationStatusFilePath) return;
+  try {
+    await FileUtilsWriteJsonAtomic(
+      recommendationStatusFilePath,
+      recommendationStatus,
+    );
+  } catch (error) {
+    logger.error(
+      `Failed to persist recommendation status: ${error?.message || error}`,
+      error,
+    );
+  }
+}
+
+async function RecommendationSetStatus(
+  status: RecommendationGenerationState,
+  lastError: string | null,
+  options: { markAttempt?: boolean; markSuccess?: boolean } = {},
+): Promise<void> {
+  const now = new Date().toISOString();
+  recommendationStatus = {
+    status,
+    lastAttemptAt: options.markAttempt ? now : recommendationStatus.lastAttemptAt,
+    lastSuccessAt: options.markSuccess ? now : recommendationStatus.lastSuccessAt,
+    lastError,
+  };
+  await RecommendationPersistStatus();
+}
+
+export function RecommendationGetStatus(): RecommendationStatus {
+  return { ...recommendationStatus };
+}
+
+export function RecommendationIsConfigured(): boolean {
+  return Boolean(config?.LLM_API_KEY);
+}
+
+export function RecommendationIsGenerating(): boolean {
+  return generationInProgress;
+}
+
+export async function RecommendationMarkSkipped(): Promise<void> {
+  await RecommendationSetStatus(
+    "skipped",
+    "Generation skipped: another heavy job is still running",
+    { markAttempt: true },
+  );
+}
+
+export function RecommendationSanitizeLlmError(error: unknown): string {
+  const responseStatus = (error as { response?: { status?: unknown } })
+    ?.response?.status;
+  if (
+    typeof responseStatus === "number" &&
+    Number.isInteger(responseStatus) &&
+    responseStatus >= 100 &&
+    responseStatus <= 599
+  ) {
+    return `LLM request failed (HTTP ${responseStatus})`;
+  }
+  const code = (error as { code?: unknown })?.code;
+  if (code === "ECONNABORTED" || code === "ETIMEDOUT") {
+    return "LLM request timed out";
+  }
+  const message = String((error as { message?: unknown })?.message ?? "");
+  if (/timeout|timed out/i.test(message)) {
+    return "LLM request timed out";
+  }
+  return "LLM recommendation generation failed";
+}
+
+export function RecommendationIsValidPayload(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const payload = value as Record<string, unknown>;
+  if (typeof payload.generatedAt !== "string" || !payload.generatedAt.trim()) {
+    return false;
+  }
+  if (
+    typeof payload.periodHours !== "number" ||
+    !Number.isFinite(payload.periodHours) ||
+    payload.periodHours <= 0
+  ) {
+    return false;
+  }
+  if (
+    !payload.stats ||
+    typeof payload.stats !== "object" ||
+    Array.isArray(payload.stats)
+  ) {
+    return false;
+  }
+  if (
+    typeof payload.analysis !== "string" ||
+    typeof payload.recommendations !== "string"
+  ) {
+    return false;
+  }
+  const analysis = payload.analysis.trim();
+  const recommendations = payload.recommendations.trim();
+  // Legacy files could persist the raw LLM error text as the analysis; never
+  // serve those and force a regeneration instead.
+  if (analysis.startsWith("LLM recommendation generation failed")) {
+    return false;
+  }
+  if (analysis.startsWith("LLM returned an empty response")) {
+    return false;
+  }
+  return analysis.length > 0 || recommendations.length > 0;
 }
 
 export async function RecommendationGetCached(): Promise<{
@@ -79,7 +265,12 @@ export async function RecommendationGetCached(): Promise<{
     if (!(await fs.pathExists(recommendationFilePath))) {
       return null;
     }
-    return await fs.readJson(recommendationFilePath);
+    const cached = await fs.readJson(recommendationFilePath);
+    if (!RecommendationIsValidPayload(cached)) {
+      logger.warn("Ignoring invalid cached recommendation payload");
+      return null;
+    }
+    return cached;
   } catch (error) {
     logger.error(`Failed to read cached recommendation: ${error.message}`);
     return null;
@@ -90,7 +281,11 @@ export async function RecommendationGetCached(): Promise<{
 
 export async function RecommendationGenerate(): Promise<void> {
   const span = OTelTracer().startSpan("RecommendationGenerate");
+  generationInProgress = true;
+  let failureRecorded = false;
   try {
+    await RecommendationSetStatus("running", null, { markAttempt: true });
+
     const periodHours = Math.max(
       Number(config.LLM_RECOMMENDATION_PERIOD_HOURS) || 24,
       1,
@@ -119,39 +314,39 @@ export async function RecommendationGenerate(): Promise<void> {
     // ── Call LLM ──────────────────────────────────────────────────────────
 
     const prompt = RecommendationBuildPrompt(stats, periodHours);
-    let analysis = "";
-    let recommendations = "";
+    let fullContent = "";
 
     try {
-      const llmResponse = await callLLMWithRetry(prompt);
-      const fullContent = llmResponse || "";
-
-      // Validate response has meaningful content
-      if (!fullContent || fullContent.trim().length < 20) {
-        logger.warn("LLM returned empty or very short response");
-        analysis =
-          "LLM returned an empty response. Please check API configuration.";
-        recommendations = "";
-      } else {
-        // Split into Analysis and Recommendations sections (start-of-line anchored)
-        const analysisMatch = fullContent.match(
-          /^## Analysis\s*\n([\s\S]*?)(?=\n^## Recommendations|\n?$)/im,
-        );
-        const recommendationsMatch = fullContent.match(
-          /^## Recommendations\s*\n([\s\S]*)/im,
-        );
-        analysis = (analysisMatch?.[1] || fullContent).trim();
-        recommendations = (recommendationsMatch?.[1] || "").trim();
-
-        // Fallback: if both sections failed to parse, include the full response as analysis
-        if (!analysis && !recommendations) {
-          analysis = fullContent.trim();
-        }
-      }
+      fullContent = (await callLLMWithRetry(prompt)) || "";
     } catch (error) {
+      const sanitized = RecommendationSanitizeLlmError(error);
       logger.error(`LLM API call failed: ${error.message}`, error, span);
-      analysis = `LLM recommendation generation failed: ${error.message}`;
-      recommendations = "";
+      await RecommendationSetStatus("error", sanitized);
+      failureRecorded = true;
+      throw new Error(sanitized);
+    }
+
+    // Validate response has meaningful content
+    if (!fullContent || fullContent.trim().length < 20) {
+      logger.warn("LLM returned empty or very short response");
+      await RecommendationSetStatus("error", "LLM returned an empty response");
+      failureRecorded = true;
+      throw new Error("LLM returned an empty response");
+    }
+
+    // Split into Analysis and Recommendations sections (start-of-line anchored)
+    const analysisMatch = fullContent.match(
+      /^## Analysis\s*\n([\s\S]*?)(?=\n^## Recommendations|\n?$)/im,
+    );
+    const recommendationsMatch = fullContent.match(
+      /^## Recommendations\s*\n([\s\S]*)/im,
+    );
+    let analysis = (analysisMatch?.[1] || fullContent).trim();
+    let recommendations = (recommendationsMatch?.[1] || "").trim();
+
+    // Fallback: if both sections failed to parse, include the full response as analysis
+    if (!analysis && !recommendations) {
+      analysis = fullContent.trim();
     }
 
     // ── Persist result ────────────────────────────────────────────────────
@@ -176,6 +371,7 @@ export async function RecommendationGenerate(): Promise<void> {
       recommendations,
     };
     await FileUtilsWriteJsonAtomic(recommendationFilePath, result);
+    await RecommendationSetStatus("success", null, { markSuccess: true });
     logger.info("LLM recommendation generated and cached successfully", span);
 
     // Send notification with the recommendation and the per-service error
@@ -197,13 +393,23 @@ export async function RecommendationGenerate(): Promise<void> {
       );
     }
   } catch (err) {
+    if (!failureRecorded) {
+      await RecommendationSetStatus(
+        "error",
+        "Failed to collect statistics or persist the recommendation",
+      );
+      failureRecorded = true;
+    }
     logger.error(
       `Failed to generate recommendation: ${err.message}`,
       err,
       span,
     );
+    throw err;
+  } finally {
+    generationInProgress = false;
+    span.end();
   }
-  span.end();
 }
 
 // ── LLM API call with retry ───────────────────────────────────────────────────
@@ -259,7 +465,7 @@ export async function callLLMWithRetry(
                 "Context:\n" +
                 "- All durations are in milliseconds (ms).\n" +
                 "- Trace status codes: 0 = UNSET, 1 = OK, 2 = ERROR.\n" +
-                "- Logs with severity='error' indicate failures.\n" +
+                "- Logs with severity 'ERROR' or 'FATAL' indicate failures.\n" +
                 "- Trace names typically represent the entry-point operation (e.g., HTTP method + route).\n" +
                 "- Traces are ranked in 4 independent dimensions: by count (most frequent, usually user-facing), by cumulative duration (heaviest total time), by average duration (slowest, min 3 occurrences), and by error count (most problematic). A trace can appear in multiple lists.\n" +
                 "- 'previousPeriod' data (if present) lets you compare against the prior time window. " +
@@ -404,304 +610,335 @@ export async function RecommendationCollectStats(
   periodHours: number,
 ): Promise<RecommendationStats> {
   const span = OTelTracer().startSpan("CollectStats", context);
-
-  // ── Logs statistics ────────────────────────────────────────────────────
-
-  const logsTotalRow = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.LOGS_TOTAL[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const logsTotal = Number(logsTotalRow[0]?.count || 0);
-
-  const logsErrorsRow = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.LOGS_ERRORS[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const logsErrors = Number(logsErrorsRow[0]?.count || 0);
-
-  const logsPerServiceRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.LOGS_PER_SERVICE[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const logsPerService: LogsStats["perService"] = [];
-  const logsErrorPerServiceRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.LOGS_ERRORS_PER_SERVICE[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const errorMap: Record<string, number> = {};
-  for (const row of logsErrorPerServiceRaw) {
-    errorMap[row.serviceName] = Number(row.count);
-  }
-  for (const row of logsPerServiceRaw) {
-    const total = Number(row.count);
-    const errors = errorMap[row.serviceName] || 0;
-    logsPerService.push({
-      serviceName: row.serviceName,
-      total,
-      errors,
-      errorRate: total > 0 ? errors / total : 0,
-    });
-  }
-
-  const logsPerSeverityRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.LOGS_PER_SEVERITY[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const logsPerSeverity: LogsStats["perSeverity"] = [];
-  for (const row of logsPerSeverityRaw) {
-    logsPerSeverity.push({
-      severity: row.severity,
-      count: Number(row.count),
-    });
-  }
-
-  // Top error messages (limited to 5 with shorter text to reduce token usage)
-  const topErrorMessagesRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.LOGS_TOP_ERROR_MESSAGES[DbUtilsGetType()],
-    [periodStart, periodEnd, 5],
-  );
-  const topErrorMessages: LogsStats["topErrorMessages"] = [];
-  for (const row of topErrorMessagesRaw) {
-    topErrorMessages.push({
-      message: String(row.logText || "").substring(0, 120),
-      count: Number(row.count),
-    });
-  }
-
-  const logsStats: LogsStats = {
-    total: logsTotal,
-    errors: logsErrors,
-    perService: logsPerService,
-    perSeverity: logsPerSeverity,
-    topErrorMessages,
-  };
-
-  // ── Traces statistics ──────────────────────────────────────────────────
-
-  const tracesTotalRow = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.TRACES_TOTAL[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const tracesTotal = Number(tracesTotalRow[0]?.count || 0);
-
-  const tracesErrorRow = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.TRACES_ERRORS[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const tracesErrors = Number(tracesErrorRow[0]?.count || 0);
-
-  // Per-service with error counts
-  const tracesPerServiceRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.TRACES_PER_SERVICE[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const tracesErrorPerServiceRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.TRACES_ERRORS_PER_SERVICE[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const traceErrorMap: Record<string, number> = {};
-  for (const row of tracesErrorPerServiceRaw) {
-    traceErrorMap[row.serviceName] = Number(row.count);
-  }
-  const tracesPerService: TracesStats["perService"] = [];
-  for (const row of tracesPerServiceRaw) {
-    tracesPerService.push({
-      serviceName: row.serviceName,
-      count: Number(row.count),
-      errorCount: traceErrorMap[row.serviceName] || 0,
-    });
-  }
-
-  // Throughput
-  const requestsPerMinute =
-    periodHours > 0
-      ? Math.round((tracesTotal / (periodHours * 60)) * 10) / 10
-      : 0;
-
-  // Top trace names — exact per-(serviceName, name) aggregates computed in
-  // SQL (count, total duration, error count), plus one bounded deterministic
-  // sample of root spans for the duration percentiles. A deterministic stride
-  // avoids sorting the whole window (ORDER BY RANDOM()) and makes identical
-  // data produce identical percentiles.
-  const traceGroupAggRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.TRACES_ROOT_AGG_BY_GROUP[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-
-  const sampleCap = Math.max(
-    Number(config.LLM_RECOMMENDATION_SAMPLE_CAP) || 0,
-    1,
-  );
-  const totalRootSpans = traceGroupAggRaw.reduce(
-    (sum, row) => sum + (Number(row.count) || 0),
-    0,
-  );
-  const sampleDurations: Record<string, number[]> = {};
-  if (totalRootSpans > 0) {
-    const stride = RecommendationComputeSampleStride(totalRootSpans, sampleCap);
-    const rootSpansSampleRaw = await DbUtilsNoTelemetryQuerySQL(
-      SQL_QUERIES.TRACES_ROOT_SAMPLE[DbUtilsGetType()],
-      [periodStart, periodEnd, stride, sampleCap],
-    );
-    // Percentile samples grouped by (serviceName, name) so traces from
-    // different services that share a root span name stay separate.
-    for (const row of rootSpansSampleRaw) {
-      const key = `${row.serviceName || "unknown"}::${row.name}`;
-      if (!sampleDurations[key]) sampleDurations[key] = [];
-      sampleDurations[key].push(Number(row.duration) / 1_000_000); // ns → ms
-    }
-  }
-
-  // Sort sample durations and compute percentiles per (serviceName, name)
-  const buildTraceTypeStats = (row: {
-    serviceName: string;
-    name: string;
-    count: number | string;
-    totalDuration: number | string;
-    errorCount: number | string;
-  }): TraceTypeStats => {
-    const count = Number(row.count);
-    const totalDurationMs = Math.round(Number(row.totalDuration) / 1_000_000);
-    const avgDurationMs = count > 0 ? Math.round(totalDurationMs / count) : 0;
-    const key = `${row.serviceName || "unknown"}::${row.name}`;
-    const d = [...(sampleDurations[key] || [])].sort((a, b) => a - b);
-    const p = (pct: number): number => {
-      if (d.length === 0) return avgDurationMs;
-      const idx = Math.ceil((pct / 100) * d.length) - 1;
-      return Math.round(d[Math.max(0, Math.min(idx, d.length - 1))]);
-    };
-    return {
-      serviceName: row.serviceName || "unknown",
-      name: row.name,
-      count,
-      totalDurationMs,
-      avgDurationMs,
-      p50DurationMs: p(50),
-      p95DurationMs: p(95),
-      p99DurationMs: p(99),
-      errorCount: Number(row.errorCount),
-    };
-  };
-
-  const allTraceStats: TraceTypeStats[] = traceGroupAggRaw.map((row) =>
-    buildTraceTypeStats(row),
-  );
-
-  // Dynamic limits based on actual number of services
-  const numServices = Math.max(tracesPerService.length, 1);
-  const topTraceLimitByCount = Math.min(3 * numServices, 15);
-  const topTraceLimitByDuration = Math.min(2 * numServices, 10);
-  const topTraceLimitByAvg = Math.min(2 * numServices, 10);
-  const topTraceLimitByErrors = Math.min(2 * numServices, 10);
-
-  // Four ranking dimensions
-  const topByCount = [...allTraceStats]
-    .sort((a, b) => b.count - a.count)
-    .slice(0, topTraceLimitByCount);
-
-  const topByDuration = [...allTraceStats]
-    .sort((a, b) => b.totalDurationMs - a.totalDurationMs)
-    .slice(0, topTraceLimitByDuration);
-
-  const topByAvgDuration = [...allTraceStats]
-    .filter((t) => t.count >= 3) // exclude one-off anomalies
-    .sort((a, b) => b.avgDurationMs - a.avgDurationMs)
-    .slice(0, topTraceLimitByAvg);
-
-  const topByErrors = [...allTraceStats]
-    .filter((t) => t.errorCount > 0)
-    .sort((a, b) => b.errorCount - a.errorCount)
-    .slice(0, topTraceLimitByErrors);
-
-  // HTTP status code breakdown — exact SQL-side counts on root spans
-  // (previously a LIMIT 2000 heuristic that biased the percentages).
-  const httpStatusRaw = await DbUtilsNoTelemetryQuerySQL(
-    SQL_QUERIES.TRACES_HTTP_STATUS[DbUtilsGetType()],
-    [periodStart, periodEnd],
-  );
-  const httpStatusBreakdown: TracesStats["httpStatusBreakdown"] = [];
-  const statusMap: Record<string, Record<string, number>> = {};
-  for (const row of httpStatusRaw) {
-    // A malformed status attribute (e.g. "abc") is skipped, never fatal.
-    const range = RecommendationParseHttpStatusRange(row.code);
-    if (range === null) continue;
-    const svc = row.serviceName || "unknown";
-    if (!statusMap[svc]) statusMap[svc] = {};
-    statusMap[svc][range] = (statusMap[svc][range] || 0) + Number(row.count);
-  }
-  for (const [svc, ranges] of Object.entries(statusMap)) {
-    for (const [range, count] of Object.entries(ranges)) {
-      httpStatusBreakdown.push({ serviceName: svc, statusRange: range, count });
-    }
-  }
-  httpStatusBreakdown.sort((a, b) => b.count - a.count);
-
-  const tracesStats: TracesStats = {
-    total: tracesTotal,
-    requestsPerMinute,
-    errorCount: tracesErrors,
-    perService: tracesPerService,
-    topByCount,
-    topByDuration,
-    topByAvgDuration,
-    topByErrors,
-    httpStatusBreakdown,
-  };
-
-  // ── Previous period comparison ─────────────────────────────────────────
-  // Query the immediately preceding, non-overlapping period of equal duration
-  // from the database. This avoids misleading deltas caused by comparing
-  // overlapping or misaligned time windows from cached recommendation files.
-
-  let previousPeriod: RecommendationStats["previousPeriod"] = undefined;
   try {
-    const prevPeriodEnd = periodStart;
-    const prevPeriodStart = periodStart - (periodEnd - periodStart);
+    const dbType = DbUtilsGetType();
 
-    const prevLogsTotalRow = await DbUtilsNoTelemetryQuerySQL(
-      SQL_QUERIES.LOGS_TOTAL[DbUtilsGetType()],
-      [prevPeriodStart, prevPeriodEnd],
-    );
-    const prevLogsErrorsRow = await DbUtilsNoTelemetryQuerySQL(
-      SQL_QUERIES.LOGS_ERRORS[DbUtilsGetType()],
-      [prevPeriodStart, prevPeriodEnd],
-    );
-    const prevTracesTotalRow = await DbUtilsNoTelemetryQuerySQL(
-      SQL_QUERIES.TRACES_TOTAL[DbUtilsGetType()],
-      [prevPeriodStart, prevPeriodEnd],
-    );
-    const prevTracesErrorsRow = await DbUtilsNoTelemetryQuerySQL(
-      SQL_QUERIES.TRACES_ERRORS[DbUtilsGetType()],
-      [prevPeriodStart, prevPeriodEnd],
-    );
+    // ── Logs statistics ──────────────────────────────────────────────────
 
-    previousPeriod = {
-      logsTotal: Number(prevLogsTotalRow[0]?.count || 0),
-      logsErrors: Number(prevLogsErrorsRow[0]?.count || 0),
-      tracesTotal: Number(prevTracesTotalRow[0]?.count || 0),
-      tracesErrors: Number(prevTracesErrorsRow[0]?.count || 0),
+    const [
+      logsTotalRow,
+      logsErrorsRow,
+      logsPerServiceRaw,
+      logsErrorPerServiceRaw,
+      logsPerSeverityRaw,
+      topErrorMessagesRaw,
+    ] = await Promise.all([
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.LOGS_TOTAL[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.LOGS_ERRORS[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.LOGS_PER_SERVICE[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.LOGS_ERRORS_PER_SERVICE[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.LOGS_PER_SEVERITY[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      // Top error messages (limited to 5 with shorter text to reduce token usage)
+      DbUtilsNoTelemetryQuerySQL(
+        SQL_QUERIES.LOGS_TOP_ERROR_MESSAGES[dbType],
+        [periodStart, periodEnd, 5],
+      ),
+    ]);
+
+    const logsTotal = Number(logsTotalRow[0]?.count || 0);
+    const logsErrors = Number(logsErrorsRow[0]?.count || 0);
+
+    const logsPerService: LogsStats["perService"] = [];
+    const errorMap: Record<string, number> = {};
+    for (const row of logsErrorPerServiceRaw) {
+      errorMap[row.serviceName] = Number(row.count);
+    }
+    for (const row of logsPerServiceRaw) {
+      const total = Number(row.count);
+      const errors = errorMap[row.serviceName] || 0;
+      logsPerService.push({
+        serviceName: row.serviceName,
+        total,
+        errors,
+        errorRate: total > 0 ? errors / total : 0,
+      });
+    }
+
+    const logsPerSeverity: LogsStats["perSeverity"] = [];
+    for (const row of logsPerSeverityRaw) {
+      logsPerSeverity.push({
+        severity: row.severity,
+        count: Number(row.count),
+      });
+    }
+
+    const topErrorMessages: LogsStats["topErrorMessages"] = [];
+    for (const row of topErrorMessagesRaw) {
+      topErrorMessages.push({
+        message: String(row.logText || "").substring(0, 120),
+        count: Number(row.count),
+      });
+    }
+
+    const logsStats: LogsStats = {
+      total: logsTotal,
+      errors: logsErrors,
+      perService: logsPerService,
+      perSeverity: logsPerSeverity,
+      topErrorMessages,
     };
-  } catch {
-    // Ignore — previous period comparison is best-effort
+
+    // ── Traces statistics ────────────────────────────────────────────────
+
+    const [
+      tracesTotalRow,
+      tracesErrorRow,
+      tracesPerServiceRaw,
+      tracesErrorPerServiceRaw,
+      traceGroupAggRaw,
+      httpStatusRaw,
+    ] = await Promise.all([
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.TRACES_TOTAL[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.TRACES_ERRORS[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.TRACES_PER_SERVICE[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+      DbUtilsNoTelemetryQuerySQL(
+        SQL_QUERIES.TRACES_ERRORS_PER_SERVICE[dbType],
+        [periodStart, periodEnd],
+      ),
+      DbUtilsNoTelemetryQuerySQL(
+        SQL_QUERIES.TRACES_ROOT_AGG_BY_GROUP[dbType],
+        [periodStart, periodEnd],
+      ),
+      DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.TRACES_HTTP_STATUS[dbType], [
+        periodStart,
+        periodEnd,
+      ]),
+    ]);
+
+    const tracesTotal = Number(tracesTotalRow[0]?.count || 0);
+    const tracesErrors = Number(tracesErrorRow[0]?.count || 0);
+
+    // Per-service with error counts
+    const traceErrorMap: Record<string, number> = {};
+    for (const row of tracesErrorPerServiceRaw) {
+      traceErrorMap[row.serviceName] = Number(row.count);
+    }
+    const tracesPerService: TracesStats["perService"] = [];
+    for (const row of tracesPerServiceRaw) {
+      tracesPerService.push({
+        serviceName: row.serviceName,
+        count: Number(row.count),
+        errorCount: traceErrorMap[row.serviceName] || 0,
+      });
+    }
+
+    // Throughput
+    const requestsPerMinute =
+      periodHours > 0
+        ? Math.round((tracesTotal / (periodHours * 60)) * 10) / 10
+        : 0;
+
+    // Top trace names — exact per-(serviceName, name) aggregates computed in
+    // SQL (count, total duration, error count), plus one bounded deterministic
+    // sample of root spans for the duration percentiles. A deterministic stride
+    // avoids sorting the whole window (ORDER BY RANDOM()) and makes identical
+    // data produce identical percentiles.
+    const sampleCap = Math.max(
+      Number(config.LLM_RECOMMENDATION_SAMPLE_CAP) || 0,
+      1,
+    );
+    const totalRootSpans = traceGroupAggRaw.reduce(
+      (sum, row) => sum + (Number(row.count) || 0),
+      0,
+    );
+    const sampleDurations: Record<string, number[]> = {};
+    if (totalRootSpans > 0) {
+      const stride = RecommendationComputeSampleStride(totalRootSpans, sampleCap);
+      const rootSpansSampleRaw = await DbUtilsNoTelemetryQuerySQL(
+        SQL_QUERIES.TRACES_ROOT_SAMPLE[dbType],
+        [periodStart, periodEnd, stride, sampleCap],
+      );
+      // Percentile samples grouped by (serviceName, name) so traces from
+      // different services that share a root span name stay separate.
+      for (const row of rootSpansSampleRaw) {
+        const key = `${row.serviceName || "unknown"}::${row.name}`;
+        if (!sampleDurations[key]) sampleDurations[key] = [];
+        sampleDurations[key].push(Number(row.duration) / 1_000_000); // ns → ms
+      }
+    }
+
+    // Sort sample durations and compute percentiles per (serviceName, name)
+    const buildTraceTypeStats = (row: {
+      serviceName: string;
+      name: string;
+      count: number | string;
+      totalDuration: number | string;
+      errorCount: number | string;
+    }): TraceTypeStats => {
+      const count = Number(row.count);
+      const totalDurationMs = Math.round(Number(row.totalDuration) / 1_000_000);
+      const avgDurationMs = count > 0 ? Math.round(totalDurationMs / count) : 0;
+      const key = `${row.serviceName || "unknown"}::${row.name}`;
+      const d = [...(sampleDurations[key] || [])].sort((a, b) => a - b);
+      const p = (pct: number): number => {
+        if (d.length === 0) return avgDurationMs;
+        const idx = Math.ceil((pct / 100) * d.length) - 1;
+        return Math.round(d[Math.max(0, Math.min(idx, d.length - 1))]);
+      };
+      return {
+        serviceName: row.serviceName || "unknown",
+        name: row.name,
+        count,
+        totalDurationMs,
+        avgDurationMs,
+        p50DurationMs: p(50),
+        p95DurationMs: p(95),
+        p99DurationMs: p(99),
+        errorCount: Number(row.errorCount),
+      };
+    };
+
+    const allTraceStats: TraceTypeStats[] = traceGroupAggRaw.map((row) =>
+      buildTraceTypeStats(row),
+    );
+
+    // Dynamic limits based on actual number of services
+    const numServices = Math.max(tracesPerService.length, 1);
+    const topTraceLimitByCount = Math.min(3 * numServices, 15);
+    const topTraceLimitByDuration = Math.min(2 * numServices, 10);
+    const topTraceLimitByAvg = Math.min(2 * numServices, 10);
+    const topTraceLimitByErrors = Math.min(2 * numServices, 10);
+
+    // Four ranking dimensions
+    const topByCount = [...allTraceStats]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, topTraceLimitByCount);
+
+    const topByDuration = [...allTraceStats]
+      .sort((a, b) => b.totalDurationMs - a.totalDurationMs)
+      .slice(0, topTraceLimitByDuration);
+
+    const topByAvgDuration = [...allTraceStats]
+      .filter((t) => t.count >= 3) // exclude one-off anomalies
+      .sort((a, b) => b.avgDurationMs - a.avgDurationMs)
+      .slice(0, topTraceLimitByAvg);
+
+    const topByErrors = [...allTraceStats]
+      .filter((t) => t.errorCount > 0)
+      .sort((a, b) => b.errorCount - a.errorCount)
+      .slice(0, topTraceLimitByErrors);
+
+    // HTTP status code breakdown — exact SQL-side counts on root spans
+    // (previously a LIMIT 2000 heuristic that biased the percentages).
+    const httpStatusBreakdown: TracesStats["httpStatusBreakdown"] = [];
+    const statusMap: Record<string, Record<string, number>> = {};
+    for (const row of httpStatusRaw) {
+      // A malformed status attribute (e.g. "abc") is skipped, never fatal.
+      const range = RecommendationParseHttpStatusRange(row.code);
+      if (range === null) continue;
+      const svc = row.serviceName || "unknown";
+      if (!statusMap[svc]) statusMap[svc] = {};
+      statusMap[svc][range] = (statusMap[svc][range] || 0) + Number(row.count);
+    }
+    for (const [svc, ranges] of Object.entries(statusMap)) {
+      for (const [range, count] of Object.entries(ranges)) {
+        httpStatusBreakdown.push({ serviceName: svc, statusRange: range, count });
+      }
+    }
+    httpStatusBreakdown.sort((a, b) => b.count - a.count);
+
+    const tracesStats: TracesStats = {
+      total: tracesTotal,
+      requestsPerMinute,
+      errorCount: tracesErrors,
+      perService: tracesPerService,
+      topByCount,
+      topByDuration,
+      topByAvgDuration,
+      topByErrors,
+      httpStatusBreakdown,
+    };
+
+    // ── Previous period comparison ─────────────────────────────────────────
+    // Query the immediately preceding, non-overlapping period of equal duration
+    // from the database. This avoids misleading deltas caused by comparing
+    // overlapping or misaligned time windows from cached recommendation files.
+
+    let previousPeriod: RecommendationStats["previousPeriod"] = undefined;
+    try {
+      const prevPeriodEnd = periodStart;
+      const prevPeriodStart = periodStart - (periodEnd - periodStart);
+
+      const [
+        prevLogsTotalRow,
+        prevLogsErrorsRow,
+        prevTracesTotalRow,
+        prevTracesErrorsRow,
+      ] = await Promise.all([
+        DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.LOGS_TOTAL[dbType], [
+          prevPeriodStart,
+          prevPeriodEnd,
+        ]),
+        DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.LOGS_ERRORS[dbType], [
+          prevPeriodStart,
+          prevPeriodEnd,
+        ]),
+        DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.TRACES_TOTAL[dbType], [
+          prevPeriodStart,
+          prevPeriodEnd,
+        ]),
+        DbUtilsNoTelemetryQuerySQL(SQL_QUERIES.TRACES_ERRORS[dbType], [
+          prevPeriodStart,
+          prevPeriodEnd,
+        ]),
+      ]);
+
+      previousPeriod = {
+        logsTotal: Number(prevLogsTotalRow[0]?.count || 0),
+        logsErrors: Number(prevLogsErrorsRow[0]?.count || 0),
+        tracesTotal: Number(prevTracesTotalRow[0]?.count || 0),
+        tracesErrors: Number(prevTracesErrorsRow[0]?.count || 0),
+      };
+    } catch (err) {
+      logger.error(
+        `Failed to collect previous period statistics: ${err?.message || err}`,
+        err,
+        span,
+      );
+    }
+
+    // ── Services ────────────────────────────────────────────────────────────
+
+    const serviceSet = new Set<string>();
+    for (const s of logsPerService) serviceSet.add(s.serviceName);
+    for (const s of tracesPerService) serviceSet.add(s.serviceName);
+
+    return {
+      periodStart,
+      periodEnd,
+      periodHours,
+      services: Array.from(serviceSet).sort(),
+      logs: logsStats,
+      traces: tracesStats,
+      previousPeriod,
+    };
+  } finally {
+    span.end();
   }
-
-  // ── Services ────────────────────────────────────────────────────────────
-
-  const serviceSet = new Set<string>();
-  for (const s of logsPerService) serviceSet.add(s.serviceName);
-  for (const s of tracesPerService) serviceSet.add(s.serviceName);
-
-  span.end();
-
-  return {
-    periodStart,
-    periodEnd,
-    periodHours,
-    services: Array.from(serviceSet).sort(),
-    logs: logsStats,
-    traces: tracesStats,
-    previousPeriod,
-  };
 }
 
 // ── Untrusted telemetry helpers ───────────────────────────────────────────────
@@ -722,7 +959,7 @@ export function RecommendationSanitizePromptText(
   let text = value === null || value === undefined ? "" : String(value);
   // eslint-disable-next-line no-control-regex
   text = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
-  text = text.replace(/<\/?untrusted_telemetry_data>/gi, "[filtered]");
+  text = text.replace(/<\s*\/?\s*untrusted_telemetry_data\s*>/gi, "[filtered]");
   text = text.replace(/\s+/g, " ").trim();
   if (maxLength > 0 && text.length > maxLength) {
     text = text.slice(0, maxLength);
@@ -797,7 +1034,7 @@ export function RecommendationBuildPrompt(
   const MAX_TRACE_NAME = 200;
 
   const fmtTraceLine = (t: TraceTypeStats): string =>
-    `${sanitize(t.name, MAX_TRACE_NAME)}: ${t.count} traces, ${t.totalDurationMs}ms total, ${t.avgDurationMs}ms avg, p50=${t.p50DurationMs}ms, p95=${t.p95DurationMs}ms, p99=${t.p99DurationMs}ms, ${t.errorCount} errors`;
+    `${sanitize(t.serviceName || "unknown", MAX_SERVICE_NAME)} — ${sanitize(t.name, MAX_TRACE_NAME)}: ${t.count} traces, ${t.totalDurationMs}ms total, ${t.avgDurationMs}ms avg, p50=${t.p50DurationMs}ms, p95=${t.p95DurationMs}ms, p99=${t.p99DurationMs}ms, ${t.errorCount} errors`;
 
   // Push a trace ranking section with a hard per-section entry cap. Overall
   // budget enforcement happens once, on the whole data block.
@@ -1000,9 +1237,9 @@ const SQL_QUERIES = {
   },
   LOGS_ERRORS: {
     postgres:
-      'SELECT COUNT(*) AS count FROM logs WHERE "time" >= $1 AND "time" < $2 AND LOWER("severity") = \'error\'',
+      'SELECT COUNT(*) AS count FROM logs WHERE "time" >= $1 AND "time" < $2 AND "severity" IN (\'ERROR\', \'FATAL\')',
     sqlite:
-      "SELECT COUNT(*) AS count FROM logs WHERE time >= ? AND time < ? AND LOWER(severity) = 'error'",
+      "SELECT COUNT(*) AS count FROM logs WHERE time >= ? AND time < ? AND severity IN ('ERROR', 'FATAL')",
   },
   LOGS_PER_SERVICE: {
     postgres:
@@ -1012,9 +1249,9 @@ const SQL_QUERIES = {
   },
   LOGS_ERRORS_PER_SERVICE: {
     postgres:
-      'SELECT "serviceName", COUNT(*) AS count FROM logs WHERE "time" >= $1 AND "time" < $2 AND LOWER("severity") = \'error\' GROUP BY "serviceName" ORDER BY count DESC',
+      'SELECT "serviceName", COUNT(*) AS count FROM logs WHERE "time" >= $1 AND "time" < $2 AND "severity" IN (\'ERROR\', \'FATAL\') GROUP BY "serviceName" ORDER BY count DESC',
     sqlite:
-      "SELECT serviceName, COUNT(*) AS count FROM logs WHERE time >= ? AND time < ? AND LOWER(severity) = 'error' GROUP BY serviceName ORDER BY count DESC",
+      "SELECT serviceName, COUNT(*) AS count FROM logs WHERE time >= ? AND time < ? AND severity IN ('ERROR', 'FATAL') GROUP BY serviceName ORDER BY count DESC",
   },
   LOGS_PER_SEVERITY: {
     postgres:
@@ -1024,34 +1261,37 @@ const SQL_QUERIES = {
   },
   LOGS_TOP_ERROR_MESSAGES: {
     postgres:
-      'SELECT "logText", COUNT(*) AS count FROM logs WHERE "time" >= $1 AND "time" < $2 AND LOWER("severity") = \'error\' GROUP BY "logText" ORDER BY count DESC LIMIT $3',
+      'SELECT "logText", COUNT(*) AS count FROM logs WHERE "time" >= $1 AND "time" < $2 AND "severity" IN (\'ERROR\', \'FATAL\') GROUP BY "logText" ORDER BY count DESC LIMIT $3',
     sqlite:
-      "SELECT logText, COUNT(*) AS count FROM logs WHERE time >= ? AND time < ? AND LOWER(severity) = 'error' GROUP BY logText ORDER BY count DESC LIMIT ?",
+      "SELECT logText, COUNT(*) AS count FROM logs WHERE time >= ? AND time < ? AND severity IN ('ERROR', 'FATAL') GROUP BY logText ORDER BY count DESC LIMIT ?",
   },
   // Traces
+  // Trace totals, errors and per-service counts are root-span only, matching
+  // the rankings, the static reports and the partial covering index
+  // idx_traces_root_cover (WHERE parentSpanId IS NULL).
   TRACES_TOTAL: {
     postgres:
-      'SELECT COUNT(DISTINCT "traceId") AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2',
+      'SELECT COUNT(*) AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2 AND "parentSpanId" IS NULL',
     sqlite:
-      "SELECT COUNT(DISTINCT traceId) AS count FROM traces WHERE startTime >= ? AND startTime < ?",
+      "SELECT COUNT(*) AS count FROM traces WHERE startTime >= ? AND startTime < ? AND parentSpanId IS NULL",
   },
   TRACES_ERRORS: {
     postgres:
-      'SELECT COUNT(DISTINCT "traceId") AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2 AND "statusCode" = 2',
+      'SELECT COUNT(*) AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2 AND "parentSpanId" IS NULL AND "statusCode" = 2',
     sqlite:
-      "SELECT COUNT(DISTINCT traceId) AS count FROM traces WHERE startTime >= ? AND startTime < ? AND statusCode = 2",
+      "SELECT COUNT(*) AS count FROM traces WHERE startTime >= ? AND startTime < ? AND parentSpanId IS NULL AND statusCode = 2",
   },
   TRACES_PER_SERVICE: {
     postgres:
-      'SELECT "serviceName", COUNT(DISTINCT "traceId") AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2 GROUP BY "serviceName" ORDER BY count DESC',
+      'SELECT "serviceName", COUNT(*) AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2 AND "parentSpanId" IS NULL GROUP BY "serviceName" ORDER BY count DESC',
     sqlite:
-      "SELECT serviceName, COUNT(DISTINCT traceId) AS count FROM traces WHERE startTime >= ? AND startTime < ? GROUP BY serviceName ORDER BY count DESC",
+      "SELECT serviceName, COUNT(*) AS count FROM traces WHERE startTime >= ? AND startTime < ? AND parentSpanId IS NULL GROUP BY serviceName ORDER BY count DESC",
   },
   TRACES_ERRORS_PER_SERVICE: {
     postgres:
-      'SELECT "serviceName", COUNT(DISTINCT "traceId") AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2 AND "statusCode" = 2 GROUP BY "serviceName" ORDER BY count DESC',
+      'SELECT "serviceName", COUNT(*) AS count FROM traces WHERE "startTime" >= $1 AND "startTime" < $2 AND "parentSpanId" IS NULL AND "statusCode" = 2 GROUP BY "serviceName" ORDER BY count DESC',
     sqlite:
-      "SELECT serviceName, COUNT(DISTINCT traceId) AS count FROM traces WHERE startTime >= ? AND startTime < ? AND statusCode = 2 GROUP BY serviceName ORDER BY count DESC",
+      "SELECT serviceName, COUNT(*) AS count FROM traces WHERE startTime >= ? AND startTime < ? AND parentSpanId IS NULL AND statusCode = 2 GROUP BY serviceName ORDER BY count DESC",
   },
   TRACES_HTTP_STATUS: {
     // Raw (uncast) status values: a single non-numeric string attribute must
