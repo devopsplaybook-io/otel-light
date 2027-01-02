@@ -217,7 +217,7 @@ export default {
   opacity: 0.5;
 }
 .menu-links .active {
-  color: #3cabff;
+  color: var(--color-accent);
 }
 .menu-links {
   font-weight: bold;
@@ -242,8 +242,5 @@ export default {
 
 :root[data-theme="light"] .menu-links .inactive {
   opacity: 0.8;
-}
-:root[data-theme="light"] .menu-links .active {
-  color: #033452;
 }
 </style>

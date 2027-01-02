@@ -1,6 +1,5 @@
-import { SERVER_URL } from "~~/services/Config";
 import { AuthService } from "~~/services/AuthService";
-import { analyticsFetch } from "~~/services/AnalyticsQueue";
+import { FetchAnalyticsServices } from "~~/services/AnalyticsServices";
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const CACHE_KEY = "ServicesStore.cache";
@@ -71,23 +70,18 @@ export const ServicesStore = defineStore("ServicesStore", {
         return;
       }
       try {
-        const authHeader = await AuthService.getAuthHeader();
-        const response = await analyticsFetch(`${SERVER_URL}/analytics/services`, {
-          ...authHeader,
-        });
-        if (response.ok) {
-          const data = await response.json();
-          this.services = data.services || [];
-          this.serviceVersions = data.serviceVersions || [];
-          this.lastFetchedAt = Date.now();
-          saveCache(this.services, this.serviceVersions, this.lastFetchedAt);
+        const data = await FetchAnalyticsServices();
+        this.services = data.services;
+        this.serviceVersions = data.serviceVersions;
+        this.lastFetchedAt = Date.now();
+        saveCache(this.services, this.serviceVersions, this.lastFetchedAt);
+      } catch (error: any) {
+        const status = error?.response?.status;
+        if (status) {
+          console.error(`Services request failed with HTTP ${status}`);
         } else {
-          console.error(
-            `Services request failed with HTTP ${response.status}`,
-          );
+          console.error("Services request failed", error);
         }
-      } catch (error) {
-        console.error("Services request failed", error);
       }
     },
 

@@ -94,7 +94,7 @@ export default {
 }
 .report-meta {
   font-size: 0.8rem;
-  color: #888;
+  color: var(--color-text-muted);
 }
 .report-pending {
   font-style: italic;
@@ -102,7 +102,7 @@ export default {
 .report-empty {
   padding: 2rem;
   text-align: center;
-  color: #888;
+  color: var(--color-text-muted);
   font-style: italic;
 }
 .report-groups {
@@ -132,13 +132,13 @@ export default {
   gap: 0.5rem;
   text-align: left;
   background: none;
-  border: 1px solid #dfe3eb55;
+  border: 1px solid var(--color-border-soft);
   border-radius: 0.3rem;
   cursor: pointer;
   font-size: 0.85rem;
 }
 .report-group-row:hover {
-  border-color: #dfe3ebaa;
+  border-color: var(--color-border-strong);
 }
 .report-group-row i {
   opacity: 0.5;

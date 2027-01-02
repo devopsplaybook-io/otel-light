@@ -231,7 +231,7 @@ watch(
 
 <style scoped>
 .alert-rule-row {
-  border-bottom: 1px solid #e5e7eb;
+  border-bottom: 1px solid var(--color-border-table);
   padding-bottom: 1rem;
   margin-bottom: 1rem;
 }
@@ -294,9 +294,9 @@ watch(
   font-size: 0.8rem;
 }
 .alert-rule-invalid {
-  color: #b45309;
+  color: var(--color-warning);
 }
 .alert-rule-outcome {
-  color: #6b7280;
+  color: var(--color-text-secondary);
 }
 </style>

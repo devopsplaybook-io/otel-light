@@ -1,13 +1,126 @@
 @import "@picocss/pico/css/pico.min.css";
 @import "bootstrap-icons/font/bootstrap-icons.css";
 
-/* Shared common-web component tokens (e.g. the app update notice) mapped onto
-   Pico. Pico redefines its --pico-* values per color scheme, so these aliases
-   resolve to the current light or dark palette automatically. */
+/* Semantic design tokens mapped onto Pico. Pico redefines its --pico-* values
+   per color scheme, so the generic aliases resolve to the current light or
+   dark palette automatically; the app-specific tokens below carry explicit
+   light/dark variants where a single literal would not suit both themes. */
 :root {
+  /* Shared common-web component tokens (e.g. the app update notice) */
   --color-text: var(--pico-color);
   --color-surface-raised: var(--pico-card-sectioning-background-color);
   --color-border: var(--pico-card-border-color);
   --color-primary: var(--pico-primary-background);
   --color-on-primary: var(--pico-primary-inverse);
+  --color-primary-hover: #125ea2;
+  --color-on-accent: #fff;
+
+  /* Text and surfaces */
+  --color-text-muted: #888;
+  --color-text-secondary: #6b7280;
+  --color-text-strong: #374151;
+  --color-foreground: #bcc6ce;
+  --color-accent: #3cabff;
+  --color-surface-hover: #dfe3eb22;
+  --color-surface-subtle: #dfe3eb11;
+  --color-surface-active: #dfe3eb55;
+  --color-border-soft: #dfe3eb55;
+  --color-border-translucent: #dfe3eb88;
+  --color-border-strong: #dfe3ebaa;
+  --color-divider-dashed: #666666aa;
+  --color-border-tab: #ffffff22;
+  --color-border-table: #e5e7eb;
+  --color-shadow-fab: 0 2px 8px #0002;
+
+  /* Feedback and status */
+  --color-warning: #b45309;
+  --color-warning-bg: #fef3c7;
+  --color-warning-border: #fcd34d;
+  --color-danger: #c62828;
+  --color-danger-bg: #c6282811;
+  --color-danger-border: #c6282855;
+  --color-on-danger: #fff;
+  --color-error: #b91c1c;
+  --color-success: #047857;
+  --color-message-text: #eee;
+  --color-message-info-bg: #546e7a;
+  --color-message-success-bg: #43a047;
+  --color-message-error-bg: #e53935;
+
+  /* Signal severities and spans */
+  --color-status-fatal: #8b0000;
+  --color-status-fatal-bg: #8b000033;
+  --color-status-error: #d93526;
+  --color-status-error-bg: #d9352633;
+  --color-status-warn: #ff9500;
+  --color-status-warn-bg: #ff950033;
+  --color-status-info: #0a84ff;
+  --color-status-info-bg: #0a84ff22;
+  --color-status-debug: #7c8b99;
+  --color-status-debug-bg: #7c8b9922;
+  --color-status-trace: #39b37a;
+  --color-status-trace-bg: #39b37a22;
+  --color-status-unknown: #999999;
+  --color-span-bar: #017fc0dd;
+  --color-span-connector: red;
+  --color-blink: #039be5;
+
+  /* Charts */
+  --color-chart-text: #333;
+  --color-chart-toolbar-bg: rgba(240, 240, 240, 0.7);
+
+  /* Layout */
+  --content-min-width: 1200px;
+  --search-filters-max-height: 480px;
+}
+
+:root[data-theme="light"] {
+  --color-foreground: #1d2832;
+  --color-accent: #033452;
+  --color-warning: #b45309;
+  --color-warning-bg: #fef3c7;
+  --color-warning-border: #fcd34d;
+  --color-error: #b91c1c;
+  --color-success: #047857;
+  --color-chart-text: #333;
+  --color-chart-toolbar-bg: rgba(240, 240, 240, 0.7);
+}
+
+:root[data-theme="dark"] {
+  --color-foreground: #bcc6ce;
+  --color-accent: #3cabff;
+  --color-warning: #fbbf24;
+  --color-warning-bg: rgba(180, 83, 9, 0.25);
+  --color-warning-border: #b45309;
+  --color-error: #f87171;
+  --color-success: #34d399;
+  --color-chart-text: #eee;
+  --color-chart-toolbar-bg: rgba(33, 33, 33, 0.7);
+}
+
+/* Shared signal row states */
+.trace-expanded {
+  background-color: var(--color-surface-hover);
+}
+
+.trace-span-expanded {
+  min-width: var(--content-min-width);
+  background-color: var(--color-surface-subtle);
+}
+
+/* Shared floating action button group */
+.fab-actions {
+  position: fixed;
+  bottom: 2rem;
+  right: 2rem;
+  z-index: 1000;
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+.fab-actions .fab-button {
+  position: static;
+}
+.fab-actions .fab-button i {
+  vertical-align: middle;
 }

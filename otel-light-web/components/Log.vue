@@ -50,17 +50,9 @@
 </template>
 
 <script>
-import { analyticsGet } from "~~/services/AnalyticsQueue";
-import { AuthService } from "~~/services/AuthService";
-import { SERVER_URL } from "~~/services/Config";
 import { handleError } from "~~/services/EventBus";
-import { UtilsDecompressJson } from "~/services/Utils";
-import {
-  TraceApiLogsUrl,
-  TraceApiSpansUrl,
-  TraceApiSummaryUrl,
-  TracePagePath,
-} from "~~/services/TraceLinks";
+import { FetchTraceDetails } from "~~/services/TraceDetails";
+import { TracePagePath } from "~~/services/TraceLinks";
 
 export default {
   props: {
@@ -97,27 +89,14 @@ export default {
       const requestId = (this.dialogRequestId || 0) + 1;
       this.dialogRequestId = requestId;
       try {
-        const authHeader = await AuthService.getAuthHeader();
+        const { trace, traceSpans, traceLogs } =
+          await FetchTraceDetails(traceId);
         if (requestId !== this.dialogRequestId) {
           return;
         }
-        const [summaryResponse, spansResponse, logsResponse] = await Promise.all(
-          [
-            analyticsGet(TraceApiSummaryUrl(SERVER_URL, traceId), authHeader),
-            analyticsGet(TraceApiSpansUrl(SERVER_URL, traceId), authHeader),
-            analyticsGet(TraceApiLogsUrl(SERVER_URL, traceId), authHeader),
-          ],
-        );
-        if (requestId !== this.dialogRequestId) {
-          return;
-        }
-        const traces = await UtilsDecompressJson(summaryResponse.data.traces);
-        if (requestId !== this.dialogRequestId) {
-          return;
-        }
-        this.trace = traces && traces.length === 1 ? traces[0] : null;
-        this.traceSpans = spansResponse.data.spans;
-        this.traceLogs = logsResponse.data.logs || [];
+        this.trace = trace;
+        this.traceSpans = traceSpans;
+        this.traceLogs = traceLogs || [];
       } catch (error) {
         if (requestId !== this.dialogRequestId) {
           return;

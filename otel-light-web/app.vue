@@ -76,15 +76,8 @@ main {
   margin-right: 0.5em;
 }
 
-@media (prefers-color-scheme: dark) {
-  .actions i {
-    color: #bcc6ce;
-  }
-}
-@media (prefers-color-scheme: light) {
-  .actions i {
-    color: #1d2832;
-  }
+.actions i {
+  color: var(--color-foreground);
 }
 
 .fab-button {
@@ -93,18 +86,18 @@ main {
   right: 2rem;
   z-index: 1000;
   opacity: 0.3;
-  color: #fff;
+  color: var(--color-on-accent);
   border: none;
   border-radius: 2rem;
   padding: 0.5em 1.5em;
   font-size: 1rem;
-  box-shadow: 0 2px 8px #0002;
+  box-shadow: var(--color-shadow-fab);
   cursor: pointer;
   transition: background 1s;
   transition: opacity 1s;
 }
 .fab-button:hover {
-  background: #125ea2;
+  background: var(--color-primary-hover);
   opacity: 0.9;
 }
 
@@ -113,7 +106,7 @@ main {
 .trace-summary,
 .log-summary,
 .span-bar-container {
-  border-bottom: 1px dashed #666666aa;
+  border-bottom: 1px dashed var(--color-divider-dashed);
 }
 
 .signals-page {
@@ -139,14 +132,14 @@ main {
 }
 
 .no-more-data {
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 0.85em;
 }
 
 .empty-state {
   padding: 2rem 1rem;
   text-align: center;
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 0.9em;
 }
 
@@ -159,7 +152,7 @@ main {
 /* Logs */
 
 .log-summary {
-  min-width: 1200px;
+  min-width: var(--content-min-width);
   display: grid;
   grid-template-columns: 2fr 2fr 1fr 9fr;
   gap: 1rem;
@@ -173,11 +166,8 @@ main {
 
 /* Traces */
 
-.trace-summary,
-.trace-span-expanded {
-  min-width: 1200px;
-}
 .trace-summary {
+  min-width: var(--content-min-width);
   display: grid;
   grid-template-columns: 3fr 3fr 3fr 2fr 2fr 1fr 1fr;
   gap: 1rem;
@@ -201,7 +191,7 @@ main {
   font-size: 0.8em;
 }
 .trace-summary-errors {
-  background-color: #ff950033;
+  background-color: var(--color-status-warn-bg);
 }
 .trace-span-list {
   padding-top: 1rem;
@@ -234,11 +224,11 @@ main {
   position: absolute;
   top: 0;
   height: 100%;
-  background: #017fc0dd;
+  background: var(--color-span-bar);
   z-index: 1;
 }
 .span-error .span-bar {
-  background: #d93526;
+  background: var(--color-status-error);
 }
 .span-event-link {
   margin-left: 0.5em;
@@ -248,7 +238,7 @@ main {
   position: absolute;
   z-index: 0;
   opacity: 0.5;
-  border-left: 1px dashed red;
+  border-left: 1px dashed var(--color-span-connector);
   width: 2px;
 }
 .events-dialog pre {
@@ -324,7 +314,7 @@ dialog article header {
     color: inherit;
   }
   50% {
-    color: #039be5;
+    color: var(--color-blink);
   }
   100% {
     color: inherit;
@@ -333,15 +323,8 @@ dialog article header {
 
 /* Loading */
 
-:root[data-theme="dark"] .loading-indicator {
-  --c: no-repeat linear-gradient(#bcc6ce 0 0);
-}
-
-:root[data-theme="light"] .loading-indicator {
-  --c: no-repeat linear-gradient(#1d2832 0 0);
-}
-
 .loading-indicator {
+  --c: no-repeat linear-gradient(var(--color-foreground) 0 0);
   width: 15%;
   margin-left: auto;
   margin-right: auto;

@@ -261,6 +261,7 @@ import axios from "axios";
 import { SERVER_URL } from "~~/services/Config";
 import { AuthService } from "~~/services/AuthService";
 import { analyticsGet } from "~~/services/AnalyticsQueue";
+import { FetchAnalyticsServices } from "~~/services/AnalyticsServices";
 import { handleError } from "~~/services/EventBus";
 import { renderMarkdown } from "~~/services/Markdown";
 import { UtilsDecompressJson, UtilsRelativeTime } from "~~/services/Utils";
@@ -449,12 +450,11 @@ export default {
     },
     async refreshServices() {
       await this.refreshCell("services", true, async () => {
-        const response = await analyticsGet(
-          `${SERVER_URL}/analytics/services`,
-          { ...(await this.authHeader()), timeout: CELL_REQUEST_TIMEOUT_MS },
-        );
+        const data = await FetchAnalyticsServices({
+          timeout: CELL_REQUEST_TIMEOUT_MS,
+        });
         return {
-          value: (response.data?.services || []).length,
+          value: data.services.length,
           detail: null,
         };
       });
@@ -632,7 +632,7 @@ export default {
   align-items: center;
   gap: 0.3rem;
   font-size: 0.75rem;
-  color: #c62828;
+  color: var(--color-danger);
 }
 .overview-retry {
   width: auto;

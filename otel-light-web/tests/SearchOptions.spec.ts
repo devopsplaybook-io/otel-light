@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("~~/services/AnalyticsQueue", () => ({
+  analyticsGet: vi.fn().mockResolvedValue({
+    data: { services: [], serviceVersions: [] },
+  }),
   analyticsFetch: vi.fn().mockResolvedValue({
     ok: true,
     json: async () => ({ services: [], serviceVersions: [] }),

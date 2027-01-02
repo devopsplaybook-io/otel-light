@@ -55,22 +55,17 @@
 </template>
 
 <script>
-import { analyticsGet } from "~~/services/AnalyticsQueue";
 import TabNavigation from "~/components/TabNavigation.vue";
 import Loading from "~/components/Loading.vue";
 import Trace from "~/components/Trace.vue";
 import TraceSpan from "~/components/TraceSpan.vue";
 import { TracesTabs } from "~~/services/TracesTabs";
-import { UtilsDecompressJson, getDurationText } from "~/services/Utils";
+import { getDurationText } from "~/services/Utils";
 import { ExportTraceJson, ExportDownloadFile } from "~~/services/ExportService";
 import { AuthService } from "~~/services/AuthService";
-import { SERVER_URL } from "~~/services/Config";
 import { handleError, ErrorAlertText, EventBus, EventTypes } from "~~/services/EventBus";
-import {
-  TraceApiLogsUrl,
-  TraceApiSpansUrl,
-  TraceApiSummaryUrl,
-} from "~~/services/TraceLinks";
+import { FetchTraceDetails } from "~~/services/TraceDetails";
+import { ClipboardWriteText } from "@devopsplaybook.io/common-web/services/ClipboardService";
 
 export default {
   components: { TabNavigation, Loading, Trace, TraceSpan },
@@ -110,33 +105,16 @@ export default {
       this.traceSpans = [];
       this.traceLogs = [];
       try {
-        const authHeader = await AuthService.getAuthHeader();
-        const logsRequest = AuthenticationStore().hasLogsScope
-          ? analyticsGet(
-              TraceApiLogsUrl(SERVER_URL, this.traceId),
-              authHeader
-            )
-          : Promise.resolve({ data: { logs: [] } });
-        const [summaryResponse, spansResponse, logsResponse] = await Promise.all([
-          analyticsGet(
-            TraceApiSummaryUrl(SERVER_URL, this.traceId),
-            authHeader
-          ),
-          analyticsGet(
-            TraceApiSpansUrl(SERVER_URL, this.traceId),
-            authHeader
-          ),
-          logsRequest,
-        ]);
-        const traces = await UtilsDecompressJson(summaryResponse.data.traces);
-        this.trace = traces && traces.length === 1 ? traces[0] : null;
-        const spans = spansResponse?.data?.spans;
-        const logs = logsResponse?.data?.logs;
-        if (!Array.isArray(spans) || !Array.isArray(logs)) {
+        const { trace, traceSpans, traceLogs } = await FetchTraceDetails(
+          this.traceId,
+          { includeLogs: AuthenticationStore().hasLogsScope },
+        );
+        if (!Array.isArray(traceSpans) || !Array.isArray(traceLogs)) {
           throw new Error("Malformed trace details response");
         }
-        this.traceSpans = spans;
-        this.traceLogs = logs;
+        this.trace = trace;
+        this.traceSpans = traceSpans;
+        this.traceLogs = traceLogs;
       } catch (err) {
         this.trace = null;
         this.traceSpans = [];
@@ -149,7 +127,7 @@ export default {
     },
     async copyLink() {
       try {
-        await navigator.clipboard.writeText(window.location.href);
+        await ClipboardWriteText(window.location.href);
         EventBus.emit(EventTypes.ALERT_MESSAGE, {
           type: "info",
           text: "Link copied",
@@ -160,7 +138,7 @@ export default {
     },
     async copyJson() {
       try {
-        await navigator.clipboard.writeText(this.traceJson());
+        await ClipboardWriteText(this.traceJson());
         EventBus.emit(EventTypes.ALERT_MESSAGE, {
           type: "info",
           text: "Trace JSON copied",
@@ -191,7 +169,7 @@ export default {
   align-items: baseline;
   justify-content: space-between;
   padding: 0.75rem 1rem;
-  border-bottom: 1px dashed #666666aa;
+  border-bottom: 1px dashed var(--color-divider-dashed);
 }
 .trace-detail-title {
   display: flex;
@@ -201,7 +179,7 @@ export default {
   min-width: 0;
 }
 .trace-detail-title span {
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 0.9em;
   white-space: nowrap;
 }

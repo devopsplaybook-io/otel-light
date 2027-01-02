@@ -86,86 +86,54 @@
 </template>
 
 <script>
-import { analyticsGet } from "~~/services/AnalyticsQueue";
 import SearchOptions from "~/components/SearchOptions.vue";
 import Loading from "~/components/Loading.vue";
 import FirstRunGuidance from "~/components/FirstRunGuidance.vue";
 import { ServicesStore } from "~/stores/ServicesStore";
 import { TracesTabs } from "~~/services/TracesTabs";
-import { UtilsDecompressJson } from "~/services/Utils";
-import { AuthService } from "~~/services/AuthService";
-import { SERVER_URL } from "~~/services/Config";
-import { handleError, ErrorAlertText, EventBus, EventTypes } from "~~/services/EventBus";
-import {
-  ServerExportDownload
-} from "~~/services/ServerExport";
-import { RefreshIntervalService } from "~~/services/RefreshIntervalService";
-import {
-  SignalCursorMax,
-  SignalDedupeById,
-  SignalQueryAdd,
-} from "~~/services/SignalCursors";
+import { handleError, EventBus, EventTypes } from "~~/services/EventBus";
+import { ServerExportDownload } from "~~/services/ServerExport";
+import { usePagedList } from "~/composables/usePagedList";
+import { useTraceDetails } from "~/composables/useTraceDetails";
 
 export default {
   components: { SearchOptions, Loading, FirstRunGuidance },
+  setup() {
+    const paged = usePagedList({
+      endpoint: "/analytics/traces",
+      responseKey: "traces",
+      beforeIdParam: "beforeTraceId",
+      afterIdParam: "afterTraceId",
+      getId: (trace) => trace.traceId,
+      getTime: (trace) => trace.startTime,
+      normalizeItem: (trace) => {
+        trace.duration = trace.endTime - trace.startTime;
+      },
+    });
+    const details = useTraceDetails({
+      includeLogs: () => AuthenticationStore().hasLogsScope,
+    });
+    return {
+      ...paged,
+      traces: paged.items,
+      fetchTraces: paged.fetchPage,
+      fetchTracesRefresh: paged.fetchRefresh,
+      traceSpans: details.traceSpans,
+      traceLogs: details.traceLogs,
+      traceErrors: details.traceErrors,
+      toggleTrace: details.toggleTrace,
+    };
+  },
   data() {
     return {
       tracesTabs: TracesTabs,
-      traces: [],
-      hasMore: true,
-      isLoadingMore: false,
-      loadedOnce: false,
-      newestCursor: null,
-      oldestCursor: null,
-      refreshIntervalId: null,
-      refreshIntervalValue: RefreshIntervalService.get(),
-      filterGeneration: 0,
-      refreshing: false,
-      refreshToken: 0,
-      traceSpans: {},
-      traceLogs: {},
-      traceErrors: {},
-      filter: {
-        queryString: "",
-      },
       sortKey: "time",
       sortOrder: "desc",
-      fetchTime: null,
-      observer: null,
     };
   },
   async created() {
     if (!(await AuthenticationStore().ensureAuthenticated())) {
       useRouter().push({ path: "/settings/profile" });
-      return;
-    }
-    this.refreshIntervalValue = RefreshIntervalService.get();
-  },
-  mounted() {
-    this.observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting && this.hasMore && !this.isLoadingMore) {
-          this.fetchTraces();
-        }
-      },
-      { threshold: 0.1 },
-    );
-    if (this.$refs.sentinel) {
-      this.observer.observe(this.$refs.sentinel);
-    }
-    const interval = parseInt(this.refreshIntervalValue, 10);
-    if (interval > 0) {
-      this.refreshIntervalId = setInterval(() => {
-        this.fetchTracesRefresh();
-      }, interval);
-    }
-  },
-  beforeUnmount() {
-    if (this.observer) {
-      this.observer.disconnect();
-    }
-    if (this.refreshIntervalId) {
-      clearInterval(this.refreshIntervalId);
     }
   },
   computed: {
@@ -206,193 +174,6 @@ export default {
     },
   },
   methods: {
-    onFilterChanged(filter) {
-      this.filter.queryString = filter.queryString;
-      this.filterGeneration++;
-      this.refreshToken++;
-      this.refreshing = false;
-      this.traces = [];
-      this.hasMore = true;
-      this.newestCursor = null;
-      this.oldestCursor = null;
-      this.isLoadingMore = false;
-      this.fetchTraces();
-    },
-    async getTraceSpans(traceId) {
-      const response = await analyticsGet(
-        `${SERVER_URL}/analytics/traces/${traceId}/spans`,
-        await AuthService.getAuthHeader(),
-      );
-      const spans = response?.data?.spans;
-      if (!Array.isArray(spans)) {
-        throw new Error("Malformed spans response");
-      }
-      return spans;
-    },
-    async getTraceLogs(traceId) {
-      if (!AuthenticationStore().hasLogsScope) {
-        return [];
-      }
-      const response = await analyticsGet(
-        `${SERVER_URL}/analytics/traces/${traceId}/logs`,
-        await AuthService.getAuthHeader(),
-      );
-      const logs = response?.data?.logs;
-      if (!Array.isArray(logs)) {
-        throw new Error("Malformed logs response");
-      }
-      return logs;
-    },
-    async toggleTrace(traceId) {
-      if (this.traceSpans[traceId]) {
-        delete this.traceSpans[traceId];
-        delete this.traceLogs[traceId];
-        delete this.traceErrors[traceId];
-        return;
-      }
-      try {
-        const spans = await this.getTraceSpans(traceId);
-        const logs = await this.getTraceLogs(traceId);
-        this.traceSpans[traceId] = spans;
-        this.traceLogs[traceId] = logs;
-        delete this.traceErrors[traceId];
-      } catch (err) {
-        delete this.traceSpans[traceId];
-        delete this.traceLogs[traceId];
-        this.traceErrors[traceId] = ErrorAlertText(err);
-        handleError(err);
-      }
-    },
-    async fetchTraces() {
-      if (!AuthService.isAuthenticated()) return;
-      if (this.isLoadingMore || !this.hasMore) return;
-      this.isLoadingMore = true;
-      const generation = this.filterGeneration;
-      const fetchTime = new Date();
-      this.fetchTime = fetchTime;
-      // Capture the filter at request start so a filter change mid-flight
-      // cannot merge stale rows into the new list.
-      const queryString = this.filter.queryString || "";
-      const cursor = this.oldestCursor;
-      // Keyset pagination: send the composite cursor of the oldest trace shown
-      // instead of OFFSET. The first page has no cursor.
-      let qs = queryString;
-      if (cursor) {
-        qs = SignalQueryAdd(qs, "before", cursor.time);
-        qs = SignalQueryAdd(qs, "beforeTraceId", cursor.id);
-      }
-      const url = `${SERVER_URL}/analytics/traces?${qs}`;
-      const authHeader = await AuthService.getAuthHeader();
-      if (generation !== this.filterGeneration) return;
-      analyticsGet(url, authHeader)
-        .then(async (response) => {
-          if (generation !== this.filterGeneration) {
-            return;
-          }
-          const newTraces = await UtilsDecompressJson(response.data.traces);
-          if (generation !== this.filterGeneration) {
-            return;
-          }
-          if (newTraces && newTraces.length > 0) {
-            for (const trace of newTraces) {
-              trace.duration = trace.endTime - trace.startTime;
-            }
-            const seenIds = new Set(this.traces.map((trace) => trace.traceId));
-            const dedupedTraces = SignalDedupeById(
-              newTraces,
-              (trace) => trace.traceId,
-              seenIds,
-            );
-            this.traces = [...this.traces, ...dedupedTraces];
-            if (this.newestCursor === null) {
-              this.newestCursor = this.cursorOf(newTraces[0]);
-            }
-            // Update the cursor to the oldest trace on this page for next fetch
-            this.oldestCursor = this.cursorOf(newTraces[newTraces.length - 1]);
-          }
-          this.hasMore = response.data.hasMore === true;
-        })
-        .catch((err) => {
-          if (generation !== this.filterGeneration) {
-            return;
-          }
-          handleError(err);
-        })
-        .finally(() => {
-          if (generation !== this.filterGeneration) {
-            return;
-          }
-          this.isLoadingMore = false;
-          this.loadedOnce = true;
-        });
-    },
-    cursorOf(trace) {
-      return { time: trace.startTime, id: trace.traceId };
-    },
-    async fetchTracesRefresh() {
-      if (!AuthService.isAuthenticated()) return;
-      if (!this.newestCursor || this.refreshing) return;
-      const generation = this.filterGeneration;
-      const queryString = this.filter.queryString || "";
-      const refreshToken = ++this.refreshToken;
-      this.refreshing = true;
-      try {
-        // Refresh from the newest trace shown. The API returns up to PAGE_SIZE
-        // records; while `hasMore` is true there are more recent records, so
-        // keep fetching with an upper bound of the oldest record of the batch
-        // just fetched until a partial page is returned.
-        const refreshCursor = this.newestCursor;
-        let upperBound = null;
-        let newestCursor = refreshCursor;
-        const batches = [];
-        let hasMoreBatches = true;
-        while (hasMoreBatches) {
-          let qs = queryString;
-          qs = SignalQueryAdd(qs, "afterTime", refreshCursor.time);
-          qs = SignalQueryAdd(qs, "afterTraceId", refreshCursor.id);
-          if (upperBound) {
-            qs = SignalQueryAdd(qs, "before", upperBound.time);
-            qs = SignalQueryAdd(qs, "beforeTraceId", upperBound.id);
-          }
-          const url = `${SERVER_URL}/analytics/traces?${qs}`;
-          const authHeader = await AuthService.getAuthHeader();
-          if (generation !== this.filterGeneration) return;
-          const response = await analyticsGet(url, authHeader);
-          if (generation !== this.filterGeneration) return;
-          const batch = await UtilsDecompressJson(response.data.traces);
-          if (generation !== this.filterGeneration) return;
-          if (!batch || batch.length === 0) {
-            break;
-          }
-          for (const trace of batch) {
-            trace.duration = trace.endTime - trace.startTime;
-          }
-          batches.push(batch);
-          newestCursor = SignalCursorMax(newestCursor, this.cursorOf(batch[0]));
-          upperBound = this.cursorOf(batch[batch.length - 1]);
-          hasMoreBatches = response.data.hasMore === true;
-        }
-        if (generation !== this.filterGeneration) return;
-        if (batches.length > 0) {
-          const seenIds = new Set(this.traces.map((trace) => trace.traceId));
-          const newTraces = SignalDedupeById(
-            batches.flat(),
-            (trace) => trace.traceId,
-            seenIds,
-          );
-          this.traces = [...newTraces, ...this.traces];
-          this.newestCursor = newestCursor;
-        }
-      } catch (err) {
-        if (generation === this.filterGeneration) {
-          handleError(err);
-        }
-      } finally {
-        if (this.refreshToken === refreshToken) {
-          this.refreshing = false;
-        }
-      }
-    },
     sortBy(key) {
       if (this.sortKey === key) {
         this.sortOrder = this.sortOrder === "asc" ? "desc" : "asc";
@@ -430,16 +211,7 @@ export default {
 };
 </script>
 
-<style></style>
-
 <style scoped>
-.trace-expanded {
-  background-color: #dfe3eb22;
-}
-.trace-span-expanded {
-  background-color: #dfe3eb11;
-}
-
 #traces-sentinel {
   height: 1px;
 }
@@ -453,21 +225,5 @@ export default {
   margin-left: 0.5rem;
   padding: 0.2em 0.6em;
   font-size: 0.85em;
-}
-
-.fab-actions {
-  position: fixed;
-  bottom: 2rem;
-  right: 2rem;
-  z-index: 1000;
-  display: flex;
-  gap: 0.75rem;
-  align-items: center;
-}
-.fab-actions .fab-button {
-  position: static;
-}
-.fab-actions .fab-button i {
-  vertical-align: middle;
 }
 </style>

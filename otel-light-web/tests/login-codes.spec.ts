@@ -105,7 +105,20 @@ describe("loginCodeService wiring", () => {
           serverTime: "2026-01-01T00:00:00.000Z",
         },
       })
-      .mockResolvedValueOnce({ data: { approved: true } });
+      .mockResolvedValueOnce({
+        data: {
+          approved: true,
+          expiresAt: "2026-01-01T00:05:00.000Z",
+          serverTime: "2026-01-01T00:00:00.000Z",
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          approved: true,
+          expiresAt: "2026-01-01T00:05:00.000Z",
+          serverTime: "2026-01-01T00:00:00.000Z",
+        },
+      });
 
     await loginCodeService.preview("BCDFGHJK");
     expect(axiosPost).toHaveBeenNthCalledWith(

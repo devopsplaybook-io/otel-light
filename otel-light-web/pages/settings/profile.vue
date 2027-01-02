@@ -374,6 +374,7 @@ import {
 } from "~~/services/LoginCodes";
 import LoginWithCodeCard from "@devopsplaybook.io/common-web/components/LoginWithCodeCard.vue";
 import AuthorizeDeviceCard from "@devopsplaybook.io/common-web/components/AuthorizeDeviceCard.vue";
+import { ClipboardWriteText } from "@devopsplaybook.io/common-web/services/ClipboardService";
 import {
   API_TOKENS_DEFAULT_EXPIRY_DAYS,
   ApiTokensExpiryIso,
@@ -604,7 +605,7 @@ export default {
     },
     async copyApiToken() {
       try {
-        await navigator.clipboard.writeText(this.createdApiToken);
+        await ClipboardWriteText(this.createdApiToken);
         this.copiedApiToken = true;
       } catch (err) {
         handleError(err);

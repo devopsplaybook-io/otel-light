@@ -125,7 +125,7 @@
 
 <script>
 import axios from "axios";
-import { analyticsGet } from "~~/services/AnalyticsQueue";
+import { FetchAnalyticsServices } from "~~/services/AnalyticsServices";
 import { AuthService } from "~~/services/AuthService";
 import { SERVER_URL } from "~~/services/Config";
 import { EventBus, EventTypes, handleError } from "~~/services/EventBus";
@@ -221,12 +221,8 @@ export default {
     },
     async fetchServices() {
       try {
-        const url = `${SERVER_URL}/analytics/services`;
-        const response = await analyticsGet(
-          url,
-          await AuthService.getAuthHeader(),
-        );
-        this.services = response.data.services || [];
+        const data = await FetchAnalyticsServices();
+        this.services = data.services;
       } catch (err) {
         // Keep the page usable, but surface the failure instead of leaving an
         // unexplained empty service dropdown.
@@ -318,9 +314,9 @@ export default {
 
 <style scoped>
 .alerts-disabled {
-  color: #b45309;
-  background-color: #fef3c7;
-  border: 1px solid #fcd34d;
+  color: var(--color-warning);
+  background-color: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
   border-radius: 4px;
   padding: 0.6rem 0.8rem;
   margin-bottom: 1rem;
@@ -328,7 +324,7 @@ export default {
 }
 
 .alerts-hint {
-  color: #6b7280;
+  color: var(--color-text-secondary);
   font-size: 0.8rem;
   margin-bottom: 1rem;
 }
@@ -372,7 +368,7 @@ export default {
 }
 .maintenance-window-row .alert-rule-invalid {
   flex-basis: 100%;
-  color: #b45309;
+  color: var(--color-warning);
   font-size: 0.8rem;
 }
 
@@ -391,6 +387,6 @@ export default {
 }
 .test-notification-result {
   font-size: 0.8rem;
-  color: #374151;
+  color: var(--color-text-strong);
 }
 </style>

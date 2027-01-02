@@ -17,6 +17,7 @@ export default defineConfig({
   },
   test: {
     environment: "happy-dom",
+    pool: "vmThreads",
     setupFiles: ["tests/setup.ts"],
     include: ["tests/**/*.spec.ts"],
     // common-web ships raw .vue/.ts sources that must go through Vite's

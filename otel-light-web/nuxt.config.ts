@@ -30,12 +30,9 @@ export default defineNuxtConfig({
       title: "OTel Light",
       meta: [
         { name: "description", content: "otel-light" },
-        { name: "theme-color", content: "#212121" },
+        { name: "theme-color", content: "#12191f" },
       ],
-      link: [
-        { rel: "icon", href: "/images/logo.png" },
-        { rel: "stylesheet", href: "/styles.css" },
-      ],
+      link: [{ rel: "icon", href: "/images/logo.png" }],
     },
   },
   css: [

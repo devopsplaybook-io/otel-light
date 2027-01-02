@@ -10,7 +10,7 @@ vi.mock("~/components/Loading.vue", () => ({
 vi.mock("~/components/FirstRunGuidance.vue", () => ({
   default: { name: "FirstRunGuidance", render: () => null },
 }));
-vi.mock("~~/services/Clipboard", () => ({
+vi.mock("@devopsplaybook.io/common-web/services/ClipboardService", () => ({
   ClipboardWriteText: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("~~/services/EventBus", () => ({
@@ -33,7 +33,7 @@ import LogsPage from "../pages/logs/index.vue";
 import { analyticsGet } from "~~/services/AnalyticsQueue";
 import { AuthService } from "../services/AuthService";
 import { UtilsDecompressJson } from "~/services/Utils";
-import { ClipboardWriteText } from "~~/services/Clipboard";
+import { ClipboardWriteText } from "@devopsplaybook.io/common-web/services/ClipboardService";
 import { EventBus } from "~~/services/EventBus";
 
 const mockedGet = vi.mocked(analyticsGet);

@@ -641,7 +641,7 @@ export default {
 }
 .search-collapsible {
   display: grid;
-  max-height: 480px;
+  max-height: var(--search-filters-max-height);
   overflow: hidden;
   transition:
     max-height 0.3s ease,
@@ -666,10 +666,10 @@ export default {
   align-items: center;
   gap: 0.35rem;
   padding: 0.1rem 0.5rem;
-  border: 1px solid #dfe3eb88;
+  border: 1px solid var(--color-border-translucent);
   border-radius: 999px;
   font-size: 0.85em;
-  background: #dfe3eb22;
+  background: var(--color-surface-hover);
 }
 .search-chip-text {
   max-width: 32rem;
@@ -692,7 +692,7 @@ export default {
   line-height: 1;
 }
 .search-chip-clear:hover {
-  background: #dfe3eb55;
+  background: var(--color-surface-active);
 }
 @keyframes spin-once {
   from {
