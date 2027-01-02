@@ -34,5 +34,11 @@
     "mitt": "^3.0.1",
     "pinia": "^4.1.1",
     "vue3-apexcharts": "^1.11.3"
+  },
+  "overrides": {
+    "tar": "^8.2.5",
+    "@vercel/nft": {
+      "glob": "^15.0.21"
+    }
   }
 }
