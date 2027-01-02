@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ClipboardWriteText } from "../services/Clipboard";
+import { ClipboardWriteText } from "@devopsplaybook.io/common-web/services/ClipboardService";
 
 const originalExecCommand = document.execCommand;
 

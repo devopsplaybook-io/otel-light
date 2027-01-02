@@ -61,14 +61,22 @@ const DEFAULT_WINDOW_NS = 24 * 60 * 60 * 1_000_000_000;
 const REDRAW_INTERVAL_MS = 250;
 
 const SEVERITY_ORDER = ["FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+function cssColor(name, fallback) {
+  if (typeof document === "undefined") return fallback;
+  const value = getComputedStyle(document.documentElement)
+    .getPropertyValue(name)
+    .trim();
+  return value || fallback;
+}
+
 const SEVERITY_COLORS = {
-  FATAL: "#8b0000",
-  ERROR: "#d93526",
-  WARN: "#ff9500",
-  INFO: "#0a84ff",
-  DEBUG: "#7c8b99",
-  TRACE: "#39b37a",
-  UNKNOWN: "#999999",
+  FATAL: cssColor("--color-status-fatal", "#8b0000"),
+  ERROR: cssColor("--color-status-error", "#d93526"),
+  WARN: cssColor("--color-status-warn", "#ff9500"),
+  INFO: cssColor("--color-status-info", "#0a84ff"),
+  DEBUG: cssColor("--color-status-debug", "#7c8b99"),
+  TRACE: cssColor("--color-status-trace", "#39b37a"),
+  UNKNOWN: cssColor("--color-status-unknown", "#999999"),
 };
 
 export default {
@@ -334,7 +342,7 @@ export default {
 .stats-pill {
   padding: 0.25rem 0.6rem;
   border-radius: 1rem;
-  background-color: #dfe3eb22;
+  background-color: var(--color-surface-hover);
   white-space: nowrap;
 }
 .stats-total b,
@@ -342,22 +350,22 @@ export default {
   margin-right: 0.3em;
 }
 .stats-pill-fatal {
-  background-color: #8b000033;
+  background-color: var(--color-status-fatal-bg);
 }
 .stats-pill-error {
-  background-color: #d9352633;
+  background-color: var(--color-status-error-bg);
 }
 .stats-pill-warn {
-  background-color: #ff950033;
+  background-color: var(--color-status-warn-bg);
 }
 .stats-pill-info {
-  background-color: #0a84ff22;
+  background-color: var(--color-status-info-bg);
 }
 .stats-pill-debug {
-  background-color: #7c8b9922;
+  background-color: var(--color-status-debug-bg);
 }
 .stats-pill-trace {
-  background-color: #39b37a22;
+  background-color: var(--color-status-trace-bg);
 }
 .stats-chart {
   padding: 0.5rem 0;
@@ -365,7 +373,7 @@ export default {
 }
 .progress-text {
   margin-left: 0.5rem;
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 0.85em;
 }
 </style>

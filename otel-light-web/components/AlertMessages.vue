@@ -58,15 +58,15 @@ export default {
 .message {
   padding: 1rem;
   margin: 1rem;
-  color: #eee;
+  color: var(--color-message-text);
 }
 .message {
-  background-color: #546e7a;
+  background-color: var(--color-message-info-bg);
 }
 .message-info {
-  background-color: #43a047;
+  background-color: var(--color-message-success-bg);
 }
 .message-error {
-  background-color: #e53935;
+  background-color: var(--color-message-error-bg);
 }
 </style>

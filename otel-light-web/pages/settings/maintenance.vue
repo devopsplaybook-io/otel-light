@@ -65,16 +65,14 @@
 </template>
 
 <script>
-import { analyticsGet } from "~~/services/AnalyticsQueue";
+import { FetchAnalyticsServices } from "~~/services/AnalyticsServices";
 import axios from "axios";
-import SearchOptions from "~/components/SearchOptions.vue";
 import { AuthService } from "~~/services/AuthService";
 import { SERVER_URL } from "~~/services/Config";
 import { EventBus, EventTypes, handleError } from "~~/services/EventBus";
 import { cleanupRuleIssues, validateCleanupRules, cleanupRuleFix, cleanupRuleKey, CLEANUP_RUN_STATUS_CATEGORY } from "~~/services/CleanupRules";
 
 export default {
-  components: { SearchOptions },
   data() {
     return {
       services: [],
@@ -155,12 +153,8 @@ export default {
     },
     async fetchServices() {
       try {
-        const url = `${SERVER_URL}/analytics/services`;
-        const response = await analyticsGet(
-          url,
-          await AuthService.getAuthHeader(),
-        );
-        this.services = response.data.services || [];
+        const data = await FetchAnalyticsServices();
+        this.services = data.services;
       } catch (err) {
         // Keep the page usable, but surface the failure instead of leaving an
         // unexplained empty service dropdown.
@@ -263,7 +257,7 @@ export default {
 
 .delete-rule-invalid {
   grid-column: 1 / -1;
-  color: #b45309;
+  color: var(--color-warning);
   font-size: 0.8rem;
 }
 

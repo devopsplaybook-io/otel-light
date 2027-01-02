@@ -133,8 +133,6 @@
 <script>
 import { analyticsGet } from "~~/services/AnalyticsQueue";
 import SearchOptions from "~/components/SearchOptions.vue";
-import Trace from "~/components/Trace.vue";
-import TraceSpan from "~/components/TraceSpan.vue";
 import { TracesTabs } from "~~/services/TracesTabs";
 import { UtilsDecompressJson } from "~/services/Utils";
 import { AuthService } from "~~/services/AuthService";
@@ -142,8 +140,6 @@ import { SERVER_URL } from "~~/services/Config";
 import { handleError } from "~~/services/EventBus";
 import { getDurationText } from "~/services/Utils";
 import {
-  TraceApiLogsUrl,
-  TraceApiSpansUrl,
   TraceGroupToAnalyticsParams,
   TraceGroupToTracesQuery,
 } from "~~/services/TraceLinks";
@@ -151,18 +147,27 @@ import {
   TRACES_AGGREGATED_DEFAULT_SORT,
   TracesAggregatedSort,
 } from "~~/services/TracesAggregated";
+import { useTraceDetails } from "~/composables/useTraceDetails";
 
 const AGGREGATED_REQUEST_TIMEOUT_MS = 20000;
 
 export default {
-  components: { SearchOptions, Trace, TraceSpan },
+  components: { SearchOptions },
+  setup() {
+    const details = useTraceDetails({
+      includeLogs: () => AuthenticationStore().hasLogsScope,
+    });
+    return {
+      traceSpans: details.traceSpans,
+      traceLogs: details.traceLogs,
+      toggleTrace: details.toggleTrace,
+    };
+  },
   data() {
     return {
       tracesTabs: TracesTabs,
       groups: [],
       expandedGroupTraces: {},
-      traceSpans: {},
-      traceLogs: {},
       filter: {
         queryString: "",
       },
@@ -205,36 +210,6 @@ export default {
     onFilterChanged(filter) {
       this.filter.queryString = filter.queryString;
       this.fetchTraces();
-    },
-    async getTraceSpans(traceId) {
-      return await analyticsGet(
-        TraceApiSpansUrl(SERVER_URL, traceId),
-        await AuthService.getAuthHeader(),
-      ).then((response) => {
-        return response.data.spans;
-      });
-    },
-    async getTraceLogs(traceId) {
-      if (!AuthenticationStore().hasLogsScope) {
-        return [];
-      }
-      return await analyticsGet(
-        TraceApiLogsUrl(SERVER_URL, traceId),
-        await AuthService.getAuthHeader(),
-      ).then((response) => {
-        return response.data.logs;
-      });
-    },
-    async toggleTrace(traceId) {
-      if (this.traceSpans[traceId]) {
-        delete this.traceSpans[traceId];
-        delete this.traceLogs[traceId];
-      } else {
-        if (!this.traceSpans[traceId]) {
-          this.traceSpans[traceId] = await this.getTraceSpans(traceId);
-          this.traceLogs[traceId] = await this.getTraceLogs(traceId);
-        }
-      }
     },
     async fetchTraces() {
       if (!AuthService.isAuthenticated()) return;
@@ -364,9 +339,8 @@ export default {
 </script>
 
 <style scoped>
-.trace-group-summary,
-.trace-span-expanded {
-  min-width: 1200px;
+.trace-group-summary {
+  min-width: var(--content-min-width);
 }
 .trace-group-summary {
   display: grid;
@@ -407,7 +381,7 @@ export default {
   opacity: 0.2;
 }
 .trace-group-summary-errors {
-  background-color: #ff950033;
+  background-color: var(--color-status-warn-bg);
 }
 .error-badge {
   width: auto;
@@ -416,9 +390,9 @@ export default {
   border-radius: 0.75rem;
   font-size: 0.8rem;
   line-height: 1.3;
-  background-color: #c62828;
-  border-color: #c62828;
-  color: #fff;
+  background-color: var(--color-danger);
+  border-color: var(--color-danger);
+  color: var(--color-on-danger);
 }
 .trace-group-open i {
   cursor: pointer;
@@ -427,21 +401,12 @@ export default {
 .trace-group-open i:hover {
   opacity: 1;
 }
-.trace-span-expanded {
-  background-color: #dfe3eb11;
-}
-.group-selected {
-  background-color: #dfe3eb11;
+.group-selected,
+.traces-group-expanded {
+  background-color: var(--color-surface-subtle);
 }
 .traces-group-expanded {
   padding: 1rem;
-  background-color: #dfe3eb11;
-}
-.trace-expanded {
-  background-color: #dfe3eb22;
-}
-.trace-span-expanded {
-  background-color: #dfe3eb11;
 }
 .aggregated-error {
   display: flex;
@@ -451,8 +416,8 @@ export default {
   margin-bottom: 1rem;
   padding: 0.6rem 0.8rem;
   border-radius: 0.35rem;
-  background-color: #c6282811;
-  border: 1px solid #c6282855;
+  background-color: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
 }
 .aggregated-error button {
   width: auto;

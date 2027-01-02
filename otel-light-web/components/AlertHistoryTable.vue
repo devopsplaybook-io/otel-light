@@ -92,7 +92,7 @@ defineEmits(["loadMore"]);
 .alert-history-table td {
   text-align: left;
   padding: 0.45rem 0.6rem;
-  border-bottom: 1px solid #e5e7eb;
+  border-bottom: 1px solid var(--color-border-table);
   vertical-align: top;
 }
 .alert-history-time,
@@ -101,27 +101,27 @@ defineEmits(["loadMore"]);
 }
 .alert-history-value,
 .alert-history-error {
-  color: #6b7280;
+  color: var(--color-text-secondary);
   font-size: 0.75rem;
 }
 .alert-history-error {
-  color: #b45309;
+  color: var(--color-warning);
 }
 .alert-history-status {
   font-weight: 600;
 }
 .alert-history-status-error .alert-history-status {
-  color: #b91c1c;
+  color: var(--color-error);
 }
 .alert-history-status-fired .alert-history-status,
 .alert-history-status-suppressed .alert-history-status {
-  color: #b45309;
+  color: var(--color-warning);
 }
 .alert-history-status-resolved .alert-history-status {
-  color: #047857;
+  color: var(--color-success);
 }
 .alert-history-empty {
-  color: #6b7280;
+  color: var(--color-text-secondary);
   font-size: 0.85rem;
 }
 .alert-history-load-more {

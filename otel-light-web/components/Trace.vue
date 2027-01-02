@@ -26,6 +26,7 @@
 
 <script>
 import { getDurationText } from "../services/Utils";
+import { TracePagePath } from "../services/TraceLinks";
 
 export default {
   props: {
@@ -46,7 +47,7 @@ export default {
   },
   methods: {
     openTracePage() {
-      this.$router.push("/traces/" + this.trace.traceId);
+      this.$router.push(TracePagePath(this.trace.traceId));
     },
   },
 };

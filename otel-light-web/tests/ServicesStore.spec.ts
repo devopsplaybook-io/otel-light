@@ -1,21 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("~~/services/AnalyticsQueue", () => ({ analyticsFetch: vi.fn() }));
+vi.mock("~~/services/AnalyticsQueue", () => ({ analyticsGet: vi.fn() }));
 
 import { createPinia, setActivePinia } from "pinia";
 import { ServicesStore } from "../stores/ServicesStore";
-import { analyticsFetch } from "~~/services/AnalyticsQueue";
+import { analyticsGet } from "~~/services/AnalyticsQueue";
 import { AuthService } from "../services/AuthService";
 
 const CACHE_KEY = "ServicesStore.cache";
-const mockedFetch = vi.mocked(analyticsFetch);
+const mockedGet = vi.mocked(analyticsGet);
 
 function okResponse(data: any) {
-  return {
-    ok: true,
-    status: 200,
-    json: async () => data,
-  } as any;
+  return { data } as any;
 }
 
 
@@ -84,14 +80,14 @@ describe("ServicesStore", () => {
     await store.fetchServices();
     store.startAutoRefresh();
 
-    expect(mockedFetch).not.toHaveBeenCalled();
+    expect(mockedGet).not.toHaveBeenCalled();
     expect(store._intervalId).toBeNull();
   });
 
   it("logs non-OK responses instead of swallowing them", async () => {
     vi.spyOn(AuthService, "isAuthenticated").mockReturnValue(true);
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    mockedFetch.mockResolvedValue({ ok: false, status: 503 } as any);
+    mockedGet.mockRejectedValue({ response: { status: 503 } });
     const store = ServicesStore();
 
     await store.fetchServices();
@@ -106,7 +102,7 @@ describe("ServicesStore", () => {
     vi.spyOn(AuthService, "isAuthenticated").mockReturnValue(true);
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const error = new Error("network down");
-    mockedFetch.mockRejectedValue(error);
+    mockedGet.mockRejectedValue(error);
     const store = ServicesStore();
 
     await store.fetchServices();
@@ -118,7 +114,7 @@ describe("ServicesStore", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
     vi.spyOn(AuthService, "isAuthenticated").mockReturnValue(true);
-    mockedFetch.mockResolvedValue(
+    mockedGet.mockResolvedValue(
       okResponse({
         services: ["checkout"],
         serviceVersions: [{ serviceName: "checkout", serviceVersion: "1.0.0" }],
@@ -134,7 +130,7 @@ describe("ServicesStore", () => {
 
     store.startAutoRefresh();
     await vi.advanceTimersByTimeAsync(0);
-    expect(mockedFetch).toHaveBeenCalledTimes(1);
+    expect(mockedGet).toHaveBeenCalledTimes(1);
     expect(store.services).toEqual(["checkout"]);
     expect(store._intervalId).not.toBeNull();
     expect(addSpy).toHaveBeenCalledWith(
@@ -144,12 +140,12 @@ describe("ServicesStore", () => {
 
     hidden = true;
     await vi.advanceTimersByTimeAsync(6 * 60 * 1000);
-    expect(mockedFetch).toHaveBeenCalledTimes(1);
+    expect(mockedGet).toHaveBeenCalledTimes(1);
 
     hidden = false;
     document.dispatchEvent(new Event("visibilitychange"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(mockedFetch).toHaveBeenCalledTimes(2);
+    expect(mockedGet).toHaveBeenCalledTimes(2);
 
     store.stopAutoRefresh();
     expect(store._intervalId).toBeNull();
@@ -162,7 +158,7 @@ describe("ServicesStore", () => {
     await vi.advanceTimersByTimeAsync(6 * 60 * 1000);
     document.dispatchEvent(new Event("visibilitychange"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(mockedFetch).toHaveBeenCalledTimes(2);
+    expect(mockedGet).toHaveBeenCalledTimes(2);
     hiddenSpy.mockRestore();
   });
 });

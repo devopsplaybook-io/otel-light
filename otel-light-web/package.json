@@ -21,7 +21,7 @@
     "@devopsplaybook.io/common-utils": "^2.25.0"
   },
   "dependencies": {
-    "@devopsplaybook.io/common-web": "^0.23.2",
+    "@devopsplaybook.io/common-web": "^0.28.0",
     "@picocss/pico": "^2.1.1",
     "@pinia/nuxt": "^1.0.4",
     "@vueuse/core": "^15.1.0",

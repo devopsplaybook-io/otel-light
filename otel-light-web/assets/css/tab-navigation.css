@@ -3,7 +3,7 @@
   display: flex;
   gap: 0.25rem;
   margin-bottom: 1rem;
-  border-bottom: 1px solid #ffffff22;
+  border-bottom: 1px solid var(--color-border-tab);
   /* The tabs pull themselves 1px over the border (margin-bottom: -1px plus a
      2px border-bottom), so the content box must absorb that 1px: without this
      padding it is a vertical overflow, and because overflow-x: auto makes
@@ -59,10 +59,6 @@
 }
 .tab.active {
   opacity: 1;
-  color: #3cabff;
-  border-bottom-color: #3cabff;
-}
-:root[data-theme="light"] .tab.active {
-  color: #033452;
-  border-bottom-color: #033452;
+  color: var(--color-accent);
+  border-bottom-color: var(--color-accent);
 }

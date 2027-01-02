@@ -73,7 +73,7 @@
 
 <script>
 import axios from "axios";
-import { analyticsGet } from "~~/services/AnalyticsQueue";
+import { FetchAnalyticsServices } from "~~/services/AnalyticsServices";
 import { AuthService } from "~~/services/AuthService";
 import { SERVER_URL } from "~~/services/Config";
 import { handleError } from "~~/services/EventBus";
@@ -140,11 +140,8 @@ export default {
     },
     async fetchServices() {
       try {
-        const response = await analyticsGet(
-          `${SERVER_URL}/analytics/services`,
-          await AuthService.getAuthHeader(),
-        );
-        this.services = response.data.services || [];
+        const data = await FetchAnalyticsServices();
+        this.services = data.services;
       } catch {
         // the service filter is optional
       }
@@ -200,7 +197,7 @@ export default {
 
 <style scoped>
 .alert-history-hint {
-  color: #6b7280;
+  color: var(--color-text-secondary);
   font-size: 0.8rem;
   margin-bottom: 1rem;
 }
