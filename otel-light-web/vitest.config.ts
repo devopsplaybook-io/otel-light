@@ -20,11 +20,12 @@ export default defineConfig({
     pool: "vmThreads",
     setupFiles: ["tests/setup.ts"],
     include: ["tests/**/*.spec.ts"],
-    // common-web ships raw .vue/.ts sources that must go through Vite's
-    // transform pipeline in tests too.
+    // common-web ships raw .vue/.ts sources, and apexcharts ships an ESM
+    // entry inside a CommonJS package; both must go through Vite's transform
+    // pipeline in tests too.
     server: {
       deps: {
-        inline: ["@devopsplaybook.io/common-web"],
+        inline: ["@devopsplaybook.io/common-web", "apexcharts", "vue3-apexcharts"],
       },
     },
   },
