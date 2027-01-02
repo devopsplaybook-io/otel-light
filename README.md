@@ -17,8 +17,8 @@
 - Low memory footprint (<100MB)
 - Supports up to 1 million signals (Traces, Logs, Metrics)
 - **Optional LLM-powered daily recommendation**: sends telemetry statistics to an LLM for analysis and actionable recommendations
-  - Configurable period (default 24h) and cron schedule (default daily at midnight)
-  - Statistics include: log volumes and error rates, trace counts and top types by duration, metric volumes, all per service
+  - Configurable period (default 24h) and cron schedule (default `20 0 * * *`, i.e. 00:20)
+  - Statistics include: log volumes, error rates, per-severity counts and top error messages; trace counts, error rates and top trace types by count, errors and duration, all per service
   - Supports any OpenAI-compatible API (DeepSeek, OpenAI, etc.)
 - **Optional alerting 2.0**: per-service (or global) rules for log counts (ERROR/FATAL by default), metric thresholds, trace error rates/counts and heartbeats, evaluated on a schedule and pushed through the notification channel (see [Alerting](#alerting))
   - Rules managed in the settings **Alerts** tab, with the last evaluation outcome shown per rule
@@ -41,7 +41,7 @@
 - Ingestion via HTTP API (use an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) for other protocols)
 - Storage optimized for fewer than 1 million signals (SQLite); higher capacity with PostgreSQL
 - Analytics queries accelerated by targeted database indexes (covering indexes on `serviceName`/`serviceVersion`, composite time-range indexes, and JOIN/lookup indexes)
-- Service list is cached in `<DATA_DIR>/cache/services.json` and refreshed at a configurable interval to minimize expensive database scans
+- Service list and metric names are cached in `<DATA_DIR>/cache/analyticsCache.json` and refreshed at a configurable interval to minimize expensive database scans
 
 ## Quick Start
 
@@ -91,7 +91,7 @@ See [`docs/deployments`](docs/deployments) for additional deployment options.
 - **Login with a code**: codes are short-lived (5 minutes), single-use and rotate every 30 seconds; every login-code endpoint answers `Cache-Control: no-store`. Approving a code requires an interactive session; API tokens are rejected with `403 FORBIDDEN`. Codes and request tokens are never logged.
 - **Admin-only data**: reading and writing `/api/settings/:category` and the `GET /api/alerts/status`, `GET /api/alerts/history` and `POST /api/alerts/test` endpoints require the admin role.
 - **Trace logs**: `/api/analytics/traces/:traceId/logs` requires the `logs` scope; the trace pages hide/skip the log panel for users without it.
-- **Recommendation data**: `GET /api/recommendation` returns log-derived statistics (totals, per-severity counts, top error messages), so it requires **both** the `traces` and `logs` scopes. The home page hides the card for users lacking either scope.
+- **Recommendation data**: `GET /api/recommendation` returns log and trace statistics (log totals, per-severity counts, top error messages; trace totals, error rates, top trace types), so it requires **both** the `traces` and `logs` scopes. The home page hides the card for users lacking either scope.
 - **CSV export**: exported log values that start with `=`, `+`, `-`, `@`, tab, CR or LF are prefixed with an apostrophe so spreadsheets treat them as text instead of formulas.
 - **Browser tokens**: the web UI keeps its JWT in `localStorage`, so any XSS on the app origin could read it (markdown is sanitized before rendering). Tokens without a numeric `exp` claim are rejected. API tokens can be revoked immediately and their permissions are re-checked on every request. This is an accepted tradeoff of the SPA; do not host untrusted scripts on the same origin.
 
@@ -271,7 +271,7 @@ When `LLM_API_KEY` is configured, OTel Light automatically generates a daily tel
 
 ### API
 
-- `GET /api/recommendation` — Returns the latest cached recommendation (analysis + recommendations + raw statistics). Requires both the `traces` and `logs` scopes because the payload includes log-derived statistics.
+- `GET /api/recommendation` — Returns the latest cached recommendation (analysis + recommendations + raw statistics). Requires both the `traces` and `logs` scopes because the payload includes log and trace statistics.
 - `GET /api/recommendation/status` (admin) — Returns the last generation outcome (`status`: `idle`/`running`/`success`/`error`/`skipped`, timestamps and a sanitized `lastError`). Mutex skips and failures are recorded here instead of being silently lost.
 - `POST /api/recommendation/regenerate` (admin) — Starts a serialized background regeneration and answers `202 { "started": true }` immediately instead of holding the request for the LLM timeout; answers `503` when the LLM is not configured and `409` while a recommendation generation is already running. Poll `GET /api/recommendation` until its `generatedAt` changes and `GET /api/recommendation/status` for the outcome. Regenerations share the scheduled-job mutex, so they never run concurrently with each other or with scheduled runs.
 
@@ -350,7 +350,7 @@ Users can create their own API tokens from the profile page (`/settings/profile`
 - **Create**: profile page → "Create Token" → give it a name and choose an expiry (30/90/180/365 days, default 90). The plaintext token is displayed only once — copy it immediately.
 - **List / Revoke**: the profile page lists your tokens with creation date, last use and expiry (an **Expired** badge marks a past expiry); revoking a token asks for confirmation and immediately invalidates it.
 - **Last use** is refreshed at most once per hour. The optional `expiresAt`/`lastUsedAt` columns are added by the `init-0017` migration; old rows read as "Never expires" / "Never used". Expiry is enforced by the UI: a raw API client can still omit `expiresAt`.
-- **Use**: call any authenticated endpoint with the HTTP header below (e.g. `GET /api/analytics`, `GET /api/reports`, `GET /api/recommendation`):
+- **Use**: call any authenticated endpoint with the HTTP header below (e.g. `GET /api/analytics`, `GET /api/reports/longest-traces`, `GET /api/recommendation`):
 
 ```
 Authorization: Bearer <your API token>
